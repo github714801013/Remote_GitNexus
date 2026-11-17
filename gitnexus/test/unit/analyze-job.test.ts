@@ -103,7 +103,7 @@ describe('JobManager', () => {
     vi.advanceTimersByTime(1);
     expect(manager.getJob(job.id)).toMatchObject({
       status: 'failed',
-      error: 'Analysis timed out (30 minute limit)',
+      error: expect.stringContaining('Analysis timed out (30 minute limit'),
     });
     expect(manager.createJob({ repoPath: '/tmp/other' }).status).toBe('queued');
   });

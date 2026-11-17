@@ -8,6 +8,8 @@
  * stub. Here it is imported for real wherever the git probes are mocked.
  */
 
+import type { MetadataConflict } from './staleness-descriptor.js';
+
 /**
  * What a staleness check was able to establish.
  *
@@ -24,9 +26,12 @@
  *
  * - `current`  — both counts are 0, or `rev-list` could not answer but a
  *   fallback `rev-parse HEAD` resolved to the indexed commit.
- * - `behind`   — the right count is N > 0; `commitsBehind` is N, including
- *   when the left count is positive too (divergent or shallow history).
- * - `diverged` — the index is provably not at HEAD, reached two different ways:
+ * - `behind`   — the right count is N > 0 and the left count is 0;
+ *   `commitsBehind` is N.
+ * - `diverged` — the index is provably not at HEAD, reached four different ways:
+ *     - The index branch and the checked-out branch are both known and differ
+ *       (`branchMismatch`). Commits are counted across two branch histories.
+ *     - Both counts are positive: the histories have diverged.
  *     - The left count is positive and the right is 0: HEAD is an ancestor
  *       of the indexed commit (#3127). The working tree checked out an older
  *       commit than the one indexed, or a release branch behind the indexed
@@ -53,6 +58,14 @@ export type StalenessStatus = 'current' | 'behind' | 'diverged' | 'unknown';
 export interface StalenessInfo {
   isStale: boolean;
   commitsBehind: number;
+  /** 索引侧独有提交数；仅 `> 0` 时设置（双侧计数与回滚两种场景）。 */
+  commitsIndexedOnly?: number;
+  /** 索引分支；仅在分支不一致或需要说明 diverged 原因时设置。 */
+  indexBranch?: string;
+  /** 当前 checkout 分支；仅在分支不一致或需要说明 diverged 原因时设置。 */
+  headBranch?: string;
+  /** 索引分支与 checkout 分支不一致；仅 `true` 时设置。 */
+  branchMismatch?: true;
   hint?: string;
   /**
    * Always set by `checkStaleness` and `checkStalenessAsync`. Optional on the
@@ -97,9 +110,11 @@ export interface IndexedRef {
  *   feature branch, because `current` is a statement about a *ref*, not about
  *   the repository (#3291).
  *
- * `commitsBehind` is present only when git actually counted it, so `diverged`
- * carries `status` and `hint` but no number — inventing one would be the silent
- * wrong answer this exists to remove.
+ * `commitsBehind` is present only when git actually counted HEAD-only commits:
+ * a plain `behind`, or a `diverged` whose right count is positive. A rollback
+ * (`diverged` with only indexed-side commits) carries `status` and `hint` but
+ * no forward count — inventing one would be the silent wrong answer this exists
+ * to remove.
  */
 export interface StalenessPayload {
   status: StalenessStatus;
@@ -113,6 +128,15 @@ export interface StalenessPayload {
    */
   measuredAgainst?: 'HEAD';
   commitsBehind?: number;
+  /** 索引侧独有提交数；仅 `> 0` 时输出。 */
+  commitsIndexedOnly?: number;
+  /** 分支不一致时输出双方分支名。 */
+  indexBranch?: string;
+  headBranch?: string;
+  /** 仅在索引分支与 checkout 分支不一致时输出。 */
+  branchMismatch?: true;
+  /** registry 与索引 meta 不一致时的 registry 侧对照。 */
+  metadataConflict?: MetadataConflict;
   hint?: string;
 }
 
@@ -128,20 +152,47 @@ export interface StalenessPayload {
  */
 export const stalenessPayload = (
   info: StalenessInfo | undefined,
-  opts: { includeUnknown?: boolean; ref?: IndexedRef } = {},
+  opts: {
+    includeUnknown?: boolean;
+    ref?: IndexedRef;
+    metadataConflict?: MetadataConflict;
+  } = {},
 ): StalenessPayload | undefined => {
   if (!info) return undefined;
   const status = stalenessStatus(info);
   const hint = info.hint ? { hint: info.hint } : {};
+  // 新增字段只在确有内容时输出，保持无冲突/无分叉仓库的既有 payload 形状。
+  const extras = {
+    ...(info.commitsIndexedOnly !== undefined && info.commitsIndexedOnly > 0
+      ? { commitsIndexedOnly: info.commitsIndexedOnly }
+      : {}),
+    ...(info.branchMismatch
+      ? {
+          branchMismatch: true as const,
+          ...(info.indexBranch ? { indexBranch: info.indexBranch } : {}),
+          ...(info.headBranch ? { headBranch: info.headBranch } : {}),
+        }
+      : {}),
+    ...(opts.metadataConflict ? { metadataConflict: opts.metadataConflict } : {}),
+  };
+  const hasExtras = Object.keys(extras).length > 0;
 
-  // No ref: bit-identical to the pre-#3291 output for every status. This is
-  // what keeps `list_repos` and both `serve` routes byte-stable, and their
-  // exact-match tests passing unmodified.
+  // No ref: pre-#3291 output is preserved unless a new fact (branch mismatch,
+  // indexed-only commits, metadata conflict) has to be reported.
   if (!opts.ref) {
-    if (status === 'current') return undefined;
-    if (status === 'unknown') return opts.includeUnknown ? { status } : undefined;
-    if (status === 'diverged') return { status, ...hint };
-    return { status, commitsBehind: info.commitsBehind, ...hint };
+    if (status === 'current') return hasExtras ? { status, ...extras } : undefined;
+    if (status === 'unknown') {
+      return opts.includeUnknown || hasExtras ? { status, ...extras } : undefined;
+    }
+    if (status === 'diverged') {
+      return {
+        status,
+        ...(info.commitsBehind > 0 ? { commitsBehind: info.commitsBehind } : {}),
+        ...extras,
+        ...hint,
+      };
+    }
+    return { status, commitsBehind: info.commitsBehind, ...extras, ...hint };
   }
 
   const ref = {
@@ -150,7 +201,15 @@ export const stalenessPayload = (
     indexedAt: opts.ref.indexedAt,
     measuredAgainst: 'HEAD' as const,
   };
-  if (status === 'current' || status === 'unknown') return { status, ...ref };
-  if (status === 'diverged') return { status, ...ref, ...hint };
-  return { status, ...ref, commitsBehind: info.commitsBehind, ...hint };
+  if (status === 'current' || status === 'unknown') return { status, ...ref, ...extras };
+  if (status === 'diverged') {
+    return {
+      status,
+      ...ref,
+      ...(info.commitsBehind > 0 ? { commitsBehind: info.commitsBehind } : {}),
+      ...extras,
+      ...hint,
+    };
+  }
+  return { status, ...ref, commitsBehind: info.commitsBehind, ...extras, ...hint };
 };

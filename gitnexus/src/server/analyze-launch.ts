@@ -57,6 +57,11 @@ export interface LaunchDeps {
     result: AnalyzeResultIpc,
     context: { jobId: string; repoPath: string },
   ) => void;
+  /**
+   * analyze 启动前的旧格式外部存储安全绑定。必须早于 `requireStoragePath`：
+   * 未绑定前该仓库会被判 `unowned` 而直接拒绝启动。
+   */
+  bindLegacyStorage?: (repoPath: string) => Promise<void>;
 }
 
 export interface LaunchOptions {
@@ -256,8 +261,15 @@ export function resolveLaunchRouteHookConfig(repoPath: string): RouteHookConfig 
 }
 
 export function createLaunchAnalysisWorker(deps: LaunchDeps) {
-  const { jobManager, backend, acquireRepoLock, releaseRepoLock, closeDbHandle, onAnalysisFinalized } =
-    deps;
+  const {
+    jobManager,
+    backend,
+    acquireRepoLock,
+    releaseRepoLock,
+    closeDbHandle,
+    onAnalysisFinalized,
+    bindLegacyStorage,
+  } = deps;
 
   return async function launchAnalysisWorker(
     job: { id: string },
@@ -288,6 +300,9 @@ export function createLaunchAnalysisWorker(deps: LaunchDeps) {
       jobManager.updateJob(job.id, { status: 'failed', error: message });
       return;
     }
+    // 绑定先于存储预检：旧格式外部存储在回填 storagePath 前无法通过 ownership 校验。
+    await bindLegacyStorage?.(targetPath);
+    if (launchAborted(job.id)) return;
     const analyzeLockKey = await requireStoragePath(
       targetPath,
       opts.force ? ANALYZE_FORCE_STORAGE_REQUIREMENTS : ANALYZE_STORAGE_REQUIREMENTS,

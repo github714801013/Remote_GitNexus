@@ -92,16 +92,37 @@ const JOB_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
 /** Delay before force-killing an unresponsive standalone child after cancellation. */
 const CANCEL_GRACE_MS = 60_000;
 
-/**
- * 个性化：分析任务超时毫秒数。`GITNEXUS_ANALYZE_TIMEOUT_MS` 未设置或非法时
- * 沿用官方默认 30 分钟；显式设为 0 表示不限制；正数按毫秒生效。
- */
-function analyzeTimeoutMs(): number {
-  const raw = process.env.GITNEXUS_ANALYZE_TIMEOUT_MS;
-  if (raw === undefined || raw.trim() === '') return JOB_TIMEOUT_MS;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : JOB_TIMEOUT_MS;
+export type AnalyzeTimeoutSource = 'default' | 'env' | 'invalid-env-fallback';
+
+export interface AnalyzeTimeoutConfig {
+  ms: number;
+  source: AnalyzeTimeoutSource;
 }
+
+/**
+ * 个性化：分析任务超时毫秒数与取值来源。`GITNEXUS_ANALYZE_TIMEOUT_MS` 未设置或
+ * 非法时沿用官方默认 30 分钟；显式设为 0 表示不限制；正数按毫秒生效。
+ */
+export function analyzeTimeoutConfig(): AnalyzeTimeoutConfig {
+  const raw = process.env.GITNEXUS_ANALYZE_TIMEOUT_MS;
+  if (raw === undefined || raw.trim() === '') {
+    return { ms: JOB_TIMEOUT_MS, source: 'default' };
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return { ms: JOB_TIMEOUT_MS, source: 'invalid-env-fallback' };
+  }
+  return { ms: parsed, source: 'env' };
+}
+
+/** 失败文案里的取值来源说明，直接告诉运维当前生效的是默认值还是环境变量。 */
+const timeoutSourceLabel = (source: AnalyzeTimeoutSource): string => {
+  if (source === 'env') return 'set via GITNEXUS_ANALYZE_TIMEOUT_MS';
+  if (source === 'invalid-env-fallback') {
+    return 'GITNEXUS_ANALYZE_TIMEOUT_MS is invalid, using the default';
+  }
+  return 'GITNEXUS_ANALYZE_TIMEOUT_MS is unset, using the default';
+};
 
 export class JobManager {
   private jobs = new Map<string, AnalyzeJob>();
@@ -226,7 +247,8 @@ export class JobManager {
     if (previousTimer) clearTimeout(previousTimer);
 
     // 个性化：超时可配置（默认 30 分钟；0 表示不限时）。
-    const timeoutMs = analyzeTimeoutMs();
+    const timeout = analyzeTimeoutConfig();
+    const timeoutMs = timeout.ms;
     if (timeoutMs <= 0) return;
 
     // One deadline covers preflight, graph preparation, continuation, and retries.
@@ -235,7 +257,10 @@ export class JobManager {
       () => {
         const job = this.jobs.get(jobId);
         if (job && !this.isTerminal(job.status)) {
-          this.cancelJob(jobId, `Analysis timed out (${Math.round(timeoutMs / 60_000)} minute limit)`);
+          this.cancelJob(
+            jobId,
+            `Analysis timed out (${Math.round(timeoutMs / 60_000)} minute limit; ${timeoutSourceLabel(timeout.source)}; set GITNEXUS_ANALYZE_TIMEOUT_MS to a positive number of milliseconds, or 0 to disable the limit)`,
+          );
         }
       },
       Math.max(0, timeoutMs - elapsed),

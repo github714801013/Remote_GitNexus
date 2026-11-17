@@ -190,9 +190,10 @@ const removeTree = (dir: string) =>
 
 const bothHelpers: Record<
   string,
-  (repoPath: string, lastCommit: string) => Promise<StalenessInfo>
+  (repoPath: string, lastCommit: string, indexBranch?: string) => Promise<StalenessInfo>
 > = {
-  checkStaleness: async (repoPath, lastCommit) => checkStaleness(repoPath, lastCommit),
+  checkStaleness: async (repoPath, lastCommit, indexBranch) =>
+    checkStaleness(repoPath, lastCommit, indexBranch),
   checkStalenessAsync,
 };
 
@@ -259,6 +260,19 @@ describe('staleness status (#3256)', () => {
           commitsBehind: 0,
         });
       });
+
+      it('reports a branch mismatch as diverged even at the same commit (T02)', async () => {
+        const result = await check(fixture.repo, fixture.c3, 'feature-x');
+        expect(result).toMatchObject({
+          status: 'diverged',
+          isStale: true,
+          commitsBehind: 0,
+          branchMismatch: true,
+          indexBranch: 'feature-x',
+          headBranch: 'main',
+        });
+        expect(result.hint).toContain('Index was built from branch "feature-x"');
+      });
     });
   }
 });
@@ -314,10 +328,13 @@ describe('branch-pinned serve clone once git prunes the indexed commit (#3256)',
     );
     git(clone, 'checkout', '-q', '-B', 'main', 'origin/main');
 
-    // Countable while the reflog still holds the indexed commit.
+    // Countable while the reflog still holds the indexed commit. The shallow
+    // clone has no link between the two commits, so both sides count.
     expect(await checkStalenessAsync(clone, indexed)).toMatchObject({
-      status: 'behind',
+      status: 'diverged',
+      isStale: true,
       commitsBehind: 1,
+      commitsIndexedOnly: 1,
     });
 
     expireAndPrune(clone);

@@ -146,6 +146,10 @@ import {
 import { checkStalenessAsync, checkCwdMatch } from '../../core/git-staleness.js';
 import { MCP_REFRESH_TOOL, resolveMcpRefreshLimits } from '../refresh-policy.js';
 import {
+  resolveIndexDescriptor,
+  type MetadataConflict,
+} from '../../core/staleness-descriptor.js';
+import {
   stalenessPayload,
   type IndexedRef,
   type StalenessInfo,
@@ -1443,6 +1447,8 @@ interface RepoHandle {
   branch?: string;
   /** Pinned `--branch` sub-indexes available for this repo, distinct from the flat workspace slot (#2106/#2354). */
   branches?: BranchSummary[];
+  /** registry 与当前加载索引 meta 不一致时的 registry 侧对照。 */
+  metadataConflict?: MetadataConflict;
   /** Per-tool snapshot; never shared with the registry's cached handle. */
   poolIdentity?: Awaited<ReturnType<typeof statDbIdentity>>;
   generationUnknown?: boolean;
@@ -1978,8 +1984,12 @@ export function attachToolStaleness(
   result: unknown,
   info: StalenessInfo | undefined,
   ref?: IndexedRef,
+  metadataConflict?: MetadataConflict,
 ): unknown {
-  const staleness = stalenessPayload(info, ref ? { ref } : {});
+  const staleness = stalenessPayload(
+    info,
+    ref ? { ref, ...(metadataConflict ? { metadataConflict } : {}) } : {},
+  );
   if (!staleness || !canCarryStaleness(result)) {
     return result;
   }
@@ -2568,9 +2578,15 @@ export class LocalBackend {
       // Checkout-only tools also need current metadata, without opening a native DB.
       const meta = await this.readToolMetadata(repo);
       if (meta) {
-        repo.indexedAt = meta.indexedAt ?? repo.indexedAt;
-        repo.lastCommit = meta.lastCommit ?? repo.lastCommit;
-        repo.branch = meta.branch ?? repo.branch;
+        // 热读工具描述的是实际加载的索引：meta 优先，registry 作为对照。
+        const resolved = resolveIndexDescriptor(
+          { branch: repo.branch, lastCommit: repo.lastCommit, indexedAt: repo.indexedAt },
+          { branch: meta.branch, lastCommit: meta.lastCommit, indexedAt: meta.indexedAt },
+        );
+        repo.indexedAt = resolved.descriptor.indexedAt;
+        repo.lastCommit = resolved.descriptor.lastCommit;
+        repo.branch = resolved.descriptor.branch ?? repo.branch;
+        repo.metadataConflict = resolved.metadataConflict;
         // Shared graph metadata is branch-neutral. The checkout slot retains
         // its branch while the immutable graph path moves between commits.
         if (
@@ -3064,20 +3080,27 @@ export class LocalBackend {
     // variant took ~50 s; parallel async brings it under a second (#1363).
     const listing = await Promise.all(
       handles.map(async (h) => {
-        const [stale, meta] = await Promise.all([
-          checkStalenessAsync(h.repoPath, h.lastCommit),
-          loadMeta(h.storagePath).catch(() => null),
-        ]);
+        const meta = await loadMeta(h.storagePath).catch(() => null);
+        // 列表与热读工具使用同一描述符：meta 优先，registry 作为对照。
+        const { descriptor, metadataConflict } = resolveIndexDescriptor(
+          { branch: h.branch, lastCommit: h.lastCommit, indexedAt: h.indexedAt },
+          meta,
+        );
+        const stale = await checkStalenessAsync(
+          h.repoPath,
+          descriptor.lastCommit,
+          descriptor.branch ?? h.branch,
+        );
         const contentRetention = contentRetentionFromMeta(meta);
         const sourceAvailable = isFullSourceAvailable(
           contentRetention,
           contentRetention === 'full' ? await checkoutIsDirectory(h.repoPath) : false,
         );
-        return { h, stale, source: { contentRetention, sourceAvailable } };
+        return { h, stale, descriptor, metadataConflict, source: { contentRetention, sourceAvailable } };
       }),
     );
 
-    return listing.map(({ h, stale, source }) => {
+    return listing.map(({ h, stale, descriptor, metadataConflict, source }) => {
       const selfNorm = norm(h.repoPath);
       const siblings = h.remoteUrl
         ? (byRemote.get(h.remoteUrl) ?? []).filter((e) => norm(e.repoPath) !== selfNorm)
@@ -3085,11 +3108,14 @@ export class LocalBackend {
       return {
         name: h.name,
         path: h.repoPath,
-        indexedAt: h.indexedAt,
-        lastCommit: h.lastCommit,
+        indexedAt: descriptor.indexedAt,
+        lastCommit: descriptor.lastCommit,
         remoteUrl: h.remoteUrl,
         stats: h.stats,
-        staleness: stalenessPayload(stale, { includeUnknown: true }),
+        staleness: stalenessPayload(stale, {
+          includeUnknown: true,
+          ...(metadataConflict ? { metadataConflict } : {}),
+        }),
         siblings:
           siblings.length > 0
             ? siblings.map((s) => ({
@@ -3098,7 +3124,7 @@ export class LocalBackend {
                 lastCommit: s.lastCommit,
               }))
             : undefined,
-        branch: h.branch,
+        branch: descriptor.branch ?? h.branch,
         branches:
           h.branches && h.branches.length > 0
             ? h.branches.map((b) => ({
@@ -3325,6 +3351,7 @@ export class LocalBackend {
         lastCommit: repo.lastCommit,
         indexedAt: repo.indexedAt,
       },
+      repo.metadataConflict,
     );
   }
 
@@ -3364,7 +3391,9 @@ export class LocalBackend {
       // Only evict if THIS entry is still current — a later call may have
       // installed a fresh (resolving) entry for the same key before a slow
       // rejection lands, and that newer entry must not be dropped.
-      value: Promise.resolve(checkStalenessAsync(repo.repoPath, repo.lastCommit)).catch((err) => {
+      value: Promise.resolve(
+        checkStalenessAsync(repo.repoPath, repo.lastCommit, repo.branch),
+      ).catch((err) => {
         if (this.toolStalenessCache.get(repo.lbugPath) === entry) {
           this.toolStalenessCache.delete(repo.lbugPath);
         }
@@ -4242,7 +4271,9 @@ export class LocalBackend {
   }
 
   private async refreshSnapshot(repo: RepoHandle) {
-    const info = await checkStalenessAsync(repo.repoPath, repo.lastCommit).catch(() => undefined);
+    const info = await checkStalenessAsync(repo.repoPath, repo.lastCommit, repo.branch).catch(
+      () => undefined,
+    );
     return {
       indexedAt: repo.indexedAt,
       lastCommit: repo.lastCommit,

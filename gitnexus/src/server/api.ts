@@ -40,12 +40,16 @@ import {
   registerRepo,
 } from '../storage/repo-manager.js';
 import {
+  inspectStoragePath,
+  registeredStoragePath,
   requireDeletableStoragePath,
   requireRegisteredStoragePath,
+  resolveStoragePath,
   STATUS_STORAGE_REQUIREMENTS,
   StorageDeletionError,
   StorageRequirementError,
 } from '../storage/storage-resolver.js';
+import { bindLegacyExternalStorage } from '../storage/legacy-storage-binding.js';
 import {
   executeQuery,
   executePrepared,
@@ -87,7 +91,12 @@ import {
   isNeo4jEmbeddingRepairCooldownError,
 } from './search.js';
 import { fileURLToPath } from 'url';
-import { isTerminalJobStatus, JobManager, type AnalyzeJob } from './analyze-job.js';
+import {
+  analyzeTimeoutConfig,
+  isTerminalJobStatus,
+  JobManager,
+  type AnalyzeJob,
+} from './analyze-job.js';
 import { mountSSEProgress } from './sse-progress.js';
 import { projectAnalysisPhaseProgress } from '../core/analysis-progress.js';
 import { assertString, BadRequestError, createRouteLimiter } from './validation.js';
@@ -124,6 +133,7 @@ import {
   syncWithUpstream,
   type StalenessInfo,
 } from '../core/git-staleness.js';
+import { resolveIndexDescriptor } from '../core/staleness-descriptor.js';
 import { getCurrentBranchAsync } from '../storage/git.js';
 import {
   buildWebhookBranchByPath,
@@ -171,6 +181,11 @@ import {
   warnIfRateLimitKeysCollapse,
 } from './middleware.js';
 import { createLaunchAnalysisWorker } from './analyze-launch.js';
+import {
+  handleStaleAnalyzeFailure as classifyStaleAnalyzeFailure,
+  prepareStaleAnalyzeStorage as classifyStaleAnalyzeStorage,
+  type StaleAnalyzeInspectionDeps,
+} from './stale-analyze-storage.js';
 import { RepoLockRegistry } from './repo-lock-registry.js';
 import { createEmbeddingRepairCoordinator } from './embedding-repair-coordinator.js';
 import type { AnalyzeResultIpc } from './analyze-worker-ipc.js';
@@ -1378,6 +1393,25 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     | ((result: AnalyzeResultIpc, context: { jobId: string; repoPath: string }) => void)
     | undefined;
 
+  const legacyStorageBindingDeps = () => ({
+    explicitRegisteredStoragePath: registeredStoragePath,
+    loadMeta,
+    saveMeta,
+  });
+
+  /** analyze 启动前的旧格式外部存储绑定：只读检查，证据充分才写 meta。 */
+  const bindLegacyStorageBeforeAnalyze = async (repoPath: string): Promise<void> => {
+    const inspection = await inspectStoragePath(resolveStoragePath(repoPath), repoPath);
+    if (inspection.state !== 'unowned') return;
+    const bound = await bindLegacyExternalStorage(inspection, legacyStorageBindingDeps());
+    if (bound) {
+      logger.info(
+        { repoPath, storagePath: inspection.storagePath },
+        'legacy external storage bound before analyze',
+      );
+    }
+  };
+
   // Launch the analyze worker for an already-resolved repo directory. Shared by
   // the JSON /api/analyze route and the multipart /api/analyze/upload route.
   const launchAnalysisWorker = createLaunchAnalysisWorker({
@@ -1387,6 +1421,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     releaseRepoLock,
     closeDbHandle: closeLbug,
     onAnalysisFinalized: (result, context) => onAnalysisFinalized?.(result, context),
+    bindLegacyStorage: bindLegacyStorageBeforeAnalyze,
   });
 
   const resourceController = new ResourceAwareConcurrencyController();
@@ -1776,6 +1811,30 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
   // 巡检路径分析失败的仓库只跳过本轮，下一轮巡检重新参与候选。
   const staleAnalyzeFailedRepoPaths = new Set<string>();
   const DETACHED_HEAD_LABEL = 'detached';
+
+  /** 巡检的存储分类依赖：真实实现统一走 storage-resolver 与旧格式绑定。 */
+  const staleAnalyzeStorageDeps = (): StaleAnalyzeInspectionDeps => ({
+    inspectStorage: inspectStoragePath,
+    bindLegacyStorage: (inspection) =>
+      bindLegacyExternalStorage(inspection, legacyStorageBindingDeps()),
+    markFailed: (repoPath) => staleAnalyzeFailedRepoPaths.add(repoPath),
+    log: logger,
+  });
+
+  /** 巡检候选入队前分类：foreign 直接 blocked；unowned 先尝试安全绑定。 */
+  const prepareStaleAnalyzeStorage = (entry: RegistryEntry) =>
+    classifyStaleAnalyzeStorage(entry, staleAnalyzeStorageDeps());
+
+  /** 分析失败后按 unowned/foreign/其他分类；unowned 绑定成功后只重试一次。 */
+  const handleStaleAnalyzeFailure = (
+    entry: RegistryEntry,
+    params: Parameters<typeof enqueueWebhookAnalyze>[1],
+  ) =>
+    classifyStaleAnalyzeFailure(entry, params, {
+      ...staleAnalyzeStorageDeps(),
+      enqueueRetry: (repoPath, retryParams) => enqueueWebhookAnalyze(repoPath, retryParams),
+      isAlreadyInProgress: isAnalysisAlreadyInProgressError,
+    });
   const runIndexHealthCheck = async (
     source: 'startup' | 'manual' = 'startup',
   ): Promise<{ skipped: boolean }> => {
@@ -1840,6 +1899,8 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       for (const entry of entries) {
         const registryBranch = webhookBranchByPath.get(path.resolve(entry.path)) ?? entry.branch;
         const meta = await loadMeta(entry.storagePath);
+        // 分支判定与 staleness 使用实际加载索引的描述符，无 meta 时回退 registry。
+        const indexBranch = meta?.branch ?? registryBranch;
         let actualEmbeddings: number | undefined;
         if (countNeo4jEmbeddings && (meta?.stats?.nodes ?? 0) > 0) {
           try {
@@ -1863,7 +1924,11 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         }
         const staleness = remoteSync.reset
           ? { isStale: true, commitsBehind: 1 }
-          : await checkStalenessAsync(entry.path, entry.lastCommit);
+          : await checkStalenessAsync(
+              entry.path,
+              meta?.lastCommit ?? entry.lastCommit,
+              indexBranch,
+            );
 
         if (shouldRunStartupLbugHealthCheck()) {
           try {
@@ -1901,16 +1966,16 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
 
         if (shouldScheduleStartupIncrementalAnalyze(staleness)) {
           const currentBranch = await getCurrentBranchAsync(entry.path);
-          if (isKnownBranchMismatch(currentBranch, registryBranch)) {
+          if (isKnownBranchMismatch(currentBranch, indexBranch)) {
             const cloneUrl = mainCloneUrlByPath.get(path.resolve(entry.path));
             const restored =
-              cloneUrl && registryBranch
+              cloneUrl && indexBranch
                 ? await restoreIndexBranch(
                     {
                       repo: entry.name,
                       repoPath: entry.path,
                       lastCommit: entry.lastCommit,
-                      indexBranch: registryBranch,
+                      indexBranch,
                       cloneUrl,
                       checkoutBranch: currentBranch ?? DETACHED_HEAD_LABEL,
                     },
@@ -1925,7 +1990,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
               logger.info(
                 {
                   repo: entry.name,
-                  indexBranch: registryBranch,
+                  indexBranch,
                   checkoutBranch: currentBranch ?? DETACHED_HEAD_LABEL,
                 },
                 'Stale index analyze skipped: branch mismatch',
@@ -1977,19 +2042,28 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         staleAnalyzeFailedRepoPaths,
       )) {
         const { entry, commitsBehind, registryBranch } = candidate;
+        if ((await prepareStaleAnalyzeStorage(entry)) === 'blocked') continue;
+        const timeout = analyzeTimeoutConfig();
         logger.info(
-          { repo: entry.name, path: entry.path, commitsBehind },
+          {
+            repo: entry.name,
+            path: entry.path,
+            commitsBehind,
+            timeoutMs: timeout.ms,
+            timeoutSource: timeout.source,
+          },
           'Stale index analyze scheduled',
         );
-        const queued = enqueueWebhookAnalyze(entry.path, {
+        const params = {
           repoName: entry.name,
           force: false,
           deferEmbeddingRepair: true,
           registryName: entry.name,
           registryBranch,
           allowDuplicateName: true,
-        });
-        queued.done.catch((err) => {
+        };
+        const queued = enqueueWebhookAnalyze(entry.path, params);
+        queued.done.catch(async (err) => {
           if (isAnalysisAlreadyInProgressError(err)) {
             logger.debug(
               { repo: entry.name },
@@ -1997,8 +2071,18 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             );
             return;
           }
+          const outcome = await handleStaleAnalyzeFailure(entry, params).catch((inspectErr) => {
+            logger.warn(
+              { err: inspectErr, repo: entry.name, path: entry.path },
+              'stale index failure classification failed',
+            );
+            return 'other' as const;
+          });
+          if (outcome === 'retried') return;
           staleAnalyzeFailedRepoPaths.add(entry.path);
-          logger.error({ err, repo: entry.name }, 'stale index refresh failed');
+          if (outcome === 'other') {
+            logger.error({ err, repo: entry.name }, 'stale index refresh failed');
+          }
         });
       }
 
@@ -2186,9 +2270,15 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       res.json(
         await Promise.all(
           repos.map(async (r) => {
+            const meta = await loadMeta(r.storagePath).catch(() => null);
+            // 与 MCP `list_repos` 同口径：meta 是实际加载的索引，registry 只作对照。
+            const { descriptor, metadataConflict } = resolveIndexDescriptor(
+              { branch: r.branch, lastCommit: r.lastCommit, indexedAt: r.indexedAt },
+              meta,
+            );
             const [staleness, availability, wiki] = await Promise.all([
-              checkStalenessAsync(r.path, r.lastCommit),
-              getSourceAvailability(r),
+              checkStalenessAsync(r.path, descriptor.lastCommit, descriptor.branch ?? r.branch),
+              getSourceAvailability(r, meta),
               wikiQueue.refreshLifecycle(r).catch((err) => {
                 logger.warn({ err, repo: r.name }, 'wiki lifecycle refresh failed');
                 return {
@@ -2201,10 +2291,15 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
               }),
             ]);
             return {
-              ...projectRepoListEntry(r, staleness, {
-                contentRetention: availability.contentRetention ?? 'full',
-                sourceAvailable: availability.available,
-              }),
+              ...projectRepoListEntry(
+                r,
+                staleness,
+                {
+                  contentRetention: availability.contentRetention ?? 'full',
+                  sourceAvailable: availability.available,
+                },
+                { ref: descriptor, ...(metadataConflict ? { metadataConflict } : {}) },
+              ),
               wiki,
             };
           }),
@@ -2231,7 +2326,11 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       if (respondIfAnalysisPending(entry, res)) return;
       const meta = await loadMeta(entry.storagePath);
       const [staleness, availability, embeddingProgress, capabilities] = await Promise.all([
-        checkStalenessAsync(entry.path, resolveLastCommit(entry, meta)),
+        checkStalenessAsync(
+          entry.path,
+          resolveLastCommit(entry, meta),
+          meta?.branch ?? entry.branch,
+        ),
         getSourceAvailability(entry, meta),
         readEmbeddingJobProgress(entry.storagePath, meta),
         readIndexCapabilities(entry.storagePath, meta),
