@@ -1085,9 +1085,10 @@ export function buildWebhookBranchSyncCommands(url: string, branch: string): str
   return [
     ['remote', 'set-url', 'origin', url],
     ['fetch', 'origin', `+refs/heads/${branch}:${remoteRef}`],
-    ['reset', '--hard', remoteRef],
+    // 必须在切到目标分支之后再 reset：checkout 之前 reset 会作用于当前分支，
+    // 把当前分支（如 master）的引用移到目标分支的 tip。
     ['clean', '-fd', '-e', '.gitnexus', '-e', '.gitnexus/'],
-    ['checkout', '-B', branch, remoteRef],
+    ['checkout', '--force', '-B', branch, remoteRef],
     ['reset', '--hard', remoteRef],
     ['clean', '-fd', '-e', '.gitnexus', '-e', '.gitnexus/'],
   ];

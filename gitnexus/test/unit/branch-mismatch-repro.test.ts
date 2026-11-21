@@ -75,6 +75,17 @@ describe('env webhook preparation vs main repo index branch', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  it('keeps the previous branch ref when resetting the clone to another branch', async () => {
+    const releaseTip = git(['rev-parse', 'release_9ji'], mainRepo);
+
+    await cloneOrResetToBranch(pathToFileURL(origin).href, mainRepo, 'dev');
+
+    expect(git(['branch', '--show-current'], mainRepo)).toBe('dev');
+    expect(git(['rev-parse', 'HEAD'], mainRepo)).toBe(devCommit);
+    // 缺陷回归：checkout 之前的 reset 不得把原分支（release_9ji）移到目标分支的 tip。
+    expect(git(['rev-parse', 'release_9ji'], mainRepo)).toBe(releaseTip);
+  });
+
   it('keeps the main clone on its index branch when the env route prepares a worktree', async () => {
     const worktree = await prepareWebhookWorktree(
       {
