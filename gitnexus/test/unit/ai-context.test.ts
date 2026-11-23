@@ -6,6 +6,7 @@ import {
   generateAIContextFiles,
   generateGitNexusContent,
   refreshBaseRefLine,
+  refreshStatsLine,
   markdownSafeBranch,
 } from '../../src/cli/ai-context.js';
 import { _captureLogger } from '../../src/core/logger.js';
@@ -1229,6 +1230,23 @@ Old content here.
     expect(content).not.toContain('.claude/skills/generated/');
   });
 
+  it.each(['AGENTS.md', 'CLAUDE.md'] as const)(
+    'reports only the selected %s as skipped',
+    async (instructionFile) => {
+      const result = await generateAIContextFiles(
+        tmpDir,
+        storagePath,
+        'TestProject',
+        { nodes: 42, edges: 84, processes: 3 },
+        undefined,
+        { instructionFile, skipAgentsMd: true, skipSkills: true },
+      );
+      expect(result.files.filter((file) => file.includes('--skip-agents-md'))).toEqual([
+        instructionFile + ' (skipped via --skip-agents-md)',
+      ]);
+    },
+  );
+
   it('preserves manual AGENTS.md and CLAUDE.md edits when skipAgentsMd is enabled', async () => {
     const stats = { nodes: 42, edges: 84, processes: 3 };
     const agentsPath = path.join(tmpDir, 'AGENTS.md');
@@ -2060,6 +2078,242 @@ describe('count-only reindex does not churn the committed block (#2907)', () => 
   });
 });
 
+// The `alreadyUpToDate` fast path returns before generateAIContextFiles, so
+// `--no-stats` used to be a no-op on any repo that was already indexed (#3618).
+// These cover the surgical in-place refresh that fast path now runs instead.
+describe('refreshStatsLine takes --no-stats on an up-to-date index (#3618)', () => {
+  const STATS = { files: 3, nodes: 493905, edges: 698316, processes: 300 };
+
+  async function seed(files: string[], body: string): Promise<string> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-statsline-'));
+    for (const f of files) await fs.writeFile(path.join(dir, f), body, 'utf-8');
+    return dir;
+  }
+
+  async function read(dir: string, name: string): Promise<string> {
+    return fs.readFile(path.join(dir, name), 'utf-8');
+  }
+
+  it.each(['AGENTS.md', 'CLAUDE.md'] as const)(
+    'refreshes only the selected %s on explicit analyze',
+    async (instructionFile) => {
+      const original =
+        '# Custom\r\n<!-- gitnexus:start -->\r\nIndexed as **my-repo** (1 symbols, 2 relationships, 3 execution flows).\r\n<!-- gitnexus:end -->\r\n';
+      const dir = await seed(['AGENTS.md', 'CLAUDE.md'], original);
+      try {
+        const options = { instructionFile, refreshCounts: true };
+        expect((await refreshStatsLine(dir, STATS, options)).files).toEqual([instructionFile]);
+        expect(await read(dir, instructionFile)).toBe(
+          original.replace(
+            '1 symbols, 2 relationships, 3 execution flows',
+            '493905 symbols, 698316 relationships, 300 execution flows',
+          ),
+        );
+        const other = instructionFile === 'AGENTS.md' ? 'CLAUDE.md' : 'AGENTS.md';
+        await generateAIContextFiles(
+          dir,
+          path.join(dir, '.gitnexus'),
+          'my-repo',
+          { ...STATS, nodes: 42 },
+          undefined,
+          options,
+        );
+        expect(await read(dir, instructionFile)).toContain('42 symbols');
+        expect(await read(dir, other)).toBe(original);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('drops the counts and per-skill counts, preserving the rest of the block', async () => {
+    const dir = await seed(
+      ['AGENTS.md', 'CLAUDE.md'],
+      `# Project
+
+<!-- gitnexus:start -->
+# GitNexus — Code Intelligence
+
+This project is indexed by GitNexus as **my-repo** (493905 symbols, 698316 relationships, 300 execution flows). MCP tools.
+
+| Task | Read this skill file |
+|------|---------------------|
+| Work in the Auth area (40 symbols) | \`.claude/skills/gitnexus-area-auth/SKILL.md\` |
+<!-- gitnexus:end -->
+`,
+    );
+    try {
+      const res = await refreshStatsLine(dir, STATS, { noStats: true });
+      expect(res.files.sort()).toEqual(['AGENTS.md', 'CLAUDE.md']);
+      for (const f of ['AGENTS.md', 'CLAUDE.md']) {
+        const after = await read(dir, f);
+        expect(after).toContain('This project is indexed by GitNexus as **my-repo**. MCP tools.');
+        expect(after).not.toContain('493905 symbols');
+        // Trimmed block shape (#3800) is refreshed too.
+        expect(after).toContain('| Work in the Auth area | `.claude/skills/');
+        // Everything else, incl. community rows and same-line text, survives.
+        expect(after).toContain('.claude/skills/gitnexus-area-auth/SKILL.md');
+        expect(after.startsWith('# Project\n')).toBe(true);
+      }
+
+      // Idempotent: nothing left to omit.
+      expect((await refreshStatsLine(dir, STATS, { noStats: true })).files).toEqual([]);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('restores the counts when --no-stats is dropped again (#1706)', async () => {
+    const dir = await seed(
+      ['AGENTS.md'],
+      `<!-- gitnexus:start -->
+Indexed as **my-repo**. Custom sentence.
+<!-- gitnexus:end -->
+`,
+    );
+    try {
+      expect((await refreshStatsLine(dir, STATS)).files).toEqual(['AGENTS.md']);
+      expect(await read(dir, 'AGENTS.md')).toContain(
+        'Indexed as **my-repo** (493905 symbols, 698316 relationships, 300 execution flows). Custom sentence.',
+      );
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves stale counts alone so an up-to-date run never churns them (#2907)', async () => {
+    const dir = await seed(
+      ['AGENTS.md'],
+      `<!-- gitnexus:start -->
+This project is indexed by GitNexus as **my-repo** (1 symbols, 2 relationships, 3 execution flows).
+<!-- gitnexus:end -->
+`,
+    );
+    try {
+      const before = await read(dir, 'AGENTS.md');
+      expect((await refreshStatsLine(dir, STATS)).files).toEqual([]);
+      expect(await read(dir, 'AGENTS.md')).toBe(before);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['verbose LF', 'This project is indexed by GitNexus as', '\n', ' '],
+    ['compact CRLF', 'Indexed as', '\r\n', '\r\n'],
+  ])(
+    'handles wrapped counts in a %s block without duplicating them',
+    async (_label, prefix, eol, gap) => {
+      const counts = `${gap}(1 symbols,${eol}2 relationships, 3 execution${eol}flows)`;
+      const before = [
+        '# User instructions',
+        '<!-- gitnexus:start -->',
+        `${prefix} **my-repo**${counts}. Custom sentence.`,
+        '<!-- gitnexus:end -->',
+        '# User footer',
+        '',
+      ].join(eol);
+      const dir = await seed(['AGENTS.md', 'CLAUDE.md'], before);
+      try {
+        expect((await refreshStatsLine(dir, STATS)).files).toEqual([]);
+        for (const name of ['AGENTS.md', 'CLAUDE.md']) {
+          expect(await read(dir, name)).toBe(before);
+        }
+        expect((await refreshStatsLine(dir, STATS, { noStats: true })).files).toEqual([
+          'AGENTS.md',
+          'CLAUDE.md',
+        ]);
+        for (const name of ['AGENTS.md', 'CLAUDE.md']) {
+          expect(await read(dir, name)).toBe(before.replace(counts, ''));
+        }
+        expect((await refreshStatsLine(dir, STATS, { noStats: true })).files).toEqual([]);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('leaves an unrecognized parenthetical alone', async () => {
+    const before = `<!-- gitnexus:start -->\nIndexed as **my-repo** (TypeScript monorepo).\n<!-- gitnexus:end -->\n`;
+    const dir = await seed(['AGENTS.md'], before);
+    try {
+      expect((await refreshStatsLine(dir, STATS)).files).toEqual([]);
+      expect((await refreshStatsLine(dir, STATS, { noStats: true })).files).toEqual([]);
+      expect(await read(dir, 'AGENTS.md')).toBe(before);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('drops skill counts from aligned Markdown rows while preserving padding and links', async () => {
+    const before = `<!-- gitnexus:start -->
+Indexed as **my-repo** (1 symbols, 2 relationships, 3 execution flows).
+| Task                                      | Read this skill file                       |
+| ----------------------------------------- | ------------------------------------------ |
+| Work in the Auth area (40 symbols)         | \`.claude/skills/gitnexus-area-auth/SKILL.md\` |
+| Work in the API area (20 symbols)\t\t| \`.claude/skills/gitnexus-area-api/SKILL.md\` |
+<!-- gitnexus:end -->
+`;
+    const dir = await seed(['AGENTS.md', 'CLAUDE.md'], before);
+    try {
+      expect((await refreshStatsLine(dir, STATS)).files).toEqual([]);
+      await refreshStatsLine(dir, STATS, { noStats: true });
+      const expected = before
+        .replace(' (1 symbols, 2 relationships, 3 execution flows)', '')
+        .replace(' (40 symbols)', '')
+        .replace(' (20 symbols)', '');
+      for (const name of ['AGENTS.md', 'CLAUDE.md']) {
+        expect(await read(dir, name)).toBe(expected);
+      }
+      expect((await refreshStatsLine(dir, STATS, { noStats: true })).files).toEqual([]);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('honors skipAgentsMd for both AGENTS.md and CLAUDE.md', async () => {
+    const before = `<!-- gitnexus:start -->\nIndexed as **my-repo** (1 symbols, 2 relationships, 3 execution flows).\n<!-- gitnexus:end -->\n`;
+    const dir = await seed(['AGENTS.md', 'CLAUDE.md'], before);
+    try {
+      expect(
+        (await refreshStatsLine(dir, STATS, { noStats: true, skipAgentsMd: true })).files,
+      ).toEqual([]);
+      for (const name of ['AGENTS.md', 'CLAUDE.md']) {
+        expect(await read(dir, name)).toBe(before);
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('is a no-op without files, a block, or usable stats', async () => {
+    const empty = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-statsline-none-'));
+    try {
+      expect((await refreshStatsLine(empty, STATS, { noStats: true })).files).toEqual([]);
+      await fs.writeFile(path.join(empty, 'AGENTS.md'), '# no block here\n', 'utf-8');
+      expect((await refreshStatsLine(empty, STATS, { noStats: true })).files).toEqual([]);
+    } finally {
+      await fs.rm(empty, { recursive: true, force: true });
+    }
+
+    // A count-free block with no recorded stats must not be restored to zeros.
+    const dir = await seed(
+      ['AGENTS.md'],
+      `<!-- gitnexus:start -->
+This project is indexed by GitNexus as **my-repo**.
+<!-- gitnexus:end -->
+`,
+    );
+    try {
+      expect((await refreshStatsLine(dir, {})).files).toEqual([]);
+      expect((await refreshStatsLine(dir, STATS, { skipAgentsMd: true })).files).toEqual([]);
+      expect(await read(dir, 'AGENTS.md')).not.toContain('(0 symbols');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('--no-stats drops the per-cluster symbol counts too (#2907)', () => {
   const stats = { nodes: 10, edges: 20, processes: 3 };
   const skills = [{ label: 'ingestion', name: 'p-ingestion', symbolCount: 120, fileCount: 10 }];
@@ -2112,6 +2366,23 @@ Indexed as **${name}**${counts}. Lean block.
       expect(renamed.files).toContain('CLAUDE.md (updated)');
       expect(await fs.readFile(path.join(dir, 'CLAUDE.md'), 'utf-8')).toContain(
         'Indexed as **Q** (55 symbols, 66 relationships, 7 execution flows). Lean block.',
+      );
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the custom parenthetical when the project name changes', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-keep-note-'));
+    try {
+      await fs.writeFile(path.join(dir, 'CLAUDE.md'), seed('Old', ' (preview)'));
+      await generateAIContextFiles(dir, path.join(dir, '.gitnexus'), 'New', {
+        nodes: 12,
+        edges: 20,
+        processes: 3,
+      });
+      expect(await fs.readFile(path.join(dir, 'CLAUDE.md'), 'utf8')).toBe(
+        seed('New', ' (preview)'),
       );
     } finally {
       await fs.rm(dir, { recursive: true, force: true });
@@ -2358,6 +2629,69 @@ describe('block heading levels follow the file (#2774)', () => {
       expect(original).toContain('\n## GitNexus — Code Intelligence\n');
       expect(result.files).toContain('AGENTS.md (preserved)');
       expect(await fs.readFile(file, 'utf-8')).toBe(original);
+    });
+  });
+
+  it.each([false, true])(
+    'changes only the counts during explicit analysis (keep=%s)',
+    async (keep) => {
+      await withRepo(async (dir, storage) => {
+        const file = path.join(dir, 'CLAUDE.md');
+        const options = { refreshCounts: true, instructionFile: 'CLAUDE.md' as const };
+        await generateAIContextFiles(dir, storage, 'P', stats, undefined, options);
+        const block = (await fs.readFile(file, 'utf8')).trimEnd();
+        const original =
+          '    npm ci\n\n' +
+          (keep
+            ? block.replace(
+                '<!-- gitnexus:start -->',
+                '<!-- gitnexus:start -->\n<!-- gitnexus:keep -->',
+              )
+            : block) +
+          '\n\nNotes.  \n\n';
+        await fs.writeFile(file, original);
+        await generateAIContextFiles(
+          dir,
+          storage,
+          'P',
+          { ...stats, nodes: 91 },
+          undefined,
+          options,
+        );
+        expect(await fs.readFile(file, 'utf8')).toBe(
+          original.replace(stats.nodes + ' symbols', '91 symbols'),
+        );
+      });
+    },
+  );
+
+  it('retains each file’s community skills until a fresh inventory replaces them', async () => {
+    await withRepo(async (dir, storage) => {
+      const options = { skipSkills: true, refreshCounts: true };
+      const skills = [{ name: 'gitnexus-area-auth', label: 'Auth', symbolCount: 40, fileCount: 2 }];
+      await generateAIContextFiles(dir, storage, 'P', stats, skills, {
+        ...options,
+        instructionFile: 'AGENTS.md',
+      });
+      const agents = path.join(dir, 'AGENTS.md');
+      const claude = path.join(dir, 'CLAUDE.md');
+      const original = await fs.readFile(agents, 'utf8');
+      const fresh = { ...stats, nodes: 91 };
+      await generateAIContextFiles(dir, storage, 'P', fresh, undefined, options);
+      expect(await fs.readFile(agents, 'utf8')).toBe(
+        original.replace(stats.nodes + ' symbols', '91 symbols'),
+      );
+      expect(await fs.readFile(claude, 'utf8')).not.toContain('gitnexus-area-auth');
+
+      await generateAIContextFiles(dir, storage, 'P', fresh, undefined, {
+        ...options,
+        noStats: true,
+      });
+      expect(await fs.readFile(agents, 'utf8')).toContain(
+        '| Work in the Auth area | `.claude/skills/gitnexus-area-auth/SKILL.md` |',
+      );
+      await generateAIContextFiles(dir, storage, 'P', fresh, [], options);
+      expect(await fs.readFile(agents, 'utf8')).not.toContain('## CLI');
     });
   });
 

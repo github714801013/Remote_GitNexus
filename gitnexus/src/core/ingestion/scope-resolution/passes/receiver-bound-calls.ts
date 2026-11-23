@@ -197,6 +197,23 @@ function lastTopLevelDot(text: string): number {
   return last;
 }
 
+/** The type a selected producer's result has after the receiver chain's
+ *  trailing index steps (`make()[0][1]`): one `elementTypeOf` peel per step.
+ *  Undefined when a step has no element route. A chain without trailing index
+ *  steps returns `returned` unchanged. */
+function elementAfterTrailingIndexSteps(
+  returned: string,
+  receiverChain: ReferenceSite['receiverChain'],
+  elementTypeOf: ScopeResolver['elementTypeOf'],
+): string | undefined {
+  const steps = decodeReceiverChain(receiverChain)?.steps ?? [];
+  let type: string | undefined = returned;
+  for (let i = steps.length - 1; i >= 0 && steps[i]!.kind === 'index'; i--) {
+    type = type === undefined ? undefined : elementTypeOf?.(type, { kind: 'index' });
+  }
+  return type;
+}
+
 type ReceiverBoundProviderSubset = Pick<
   ScopeResolver,
   | 'isSuperReceiver'
@@ -734,6 +751,16 @@ interface ReceiverBoundOptions {
   readonly unresolvedInheritanceByClass?: ReadonlySet<string>;
 }
 
+function isReceiverSite(site: ReferenceSite): site is ReferenceSite & {
+  readonly kind: 'call' | 'read' | 'write';
+  readonly explicitReceiver: NonNullable<ReferenceSite['explicitReceiver']>;
+} {
+  return (
+    site.explicitReceiver !== undefined &&
+    (site.kind === 'call' || site.kind === 'read' || site.kind === 'write')
+  );
+}
+
 function emitReceiverBoundCallsInPass(
   graph: KnowledgeGraph,
   scopes: ScopeResolutionIndexes,
@@ -745,6 +772,12 @@ function emitReceiverBoundCallsInPass(
   model: SemanticModel,
   options: ReceiverBoundOptions,
 ): ReceiverBoundResult {
+  // Files without receiver sites still supply classes, inherited members and
+  // namespace targets to the workspace indexes when any receiver needs them.
+  const firstFile = parsedFiles.findIndex((file) => file.referenceSites.some(isReceiverSite));
+  if (firstFile === -1) {
+    return { emitted: 0, dispatchFanoutSkipped: 0, dispatchFanoutSkippedNames: [] };
+  }
   let emitted = 0;
   let dispatchFanoutSkipped = 0;
   const dispatchFanoutSkippedNames: string[] = [];
@@ -1029,8 +1062,35 @@ function emitReceiverBoundCallsInPass(
           );
           return def === 'ambiguous' ? undefined : def;
         });
+  const stableTypeBindings =
+    options.onSelectedCall === undefined && options.recordSourceBinding === undefined;
+  // Case 4 reads each simple binding at its declaration position. Its lookup
+  // omits the compound fold's decoration stripper, so it has its own answers.
+  const simpleTypeOwners = stableTypeBindings
+    ? new WeakMap<TypeRef, SymbolDefinition | null>()
+    : undefined;
+  const classBindingOfSimpleType = (
+    ref: TypeRef,
+    spelling: string,
+    lookup: ClassBindingLookup,
+  ): SymbolDefinition | undefined => {
+    const cached = simpleTypeOwners?.get(ref);
+    if (cached !== undefined) return cached ?? undefined;
+    const owner = resolveClassBindingForName(
+      ref.declaredAtScope,
+      spelling,
+      scopes,
+      undefined,
+      lookup,
+    );
+    simpleTypeOwners?.set(ref, owner ?? null);
+    return owner;
+  };
   const compoundOpts = {
     fieldFallback,
+    declaredReceiverOwners: stableTypeBindings
+      ? new WeakMap<TypeRef, SymbolDefinition | null>()
+      : undefined,
     elementTypeOf: provider.elementTypeOf,
     namespaceExportsIncludeImportedNames: provider.namespaceExportsIncludeImportedNames === true,
     namespaceMemberVisible,
@@ -1603,7 +1663,10 @@ function emitReceiverBoundCallsInPass(
   };
 
   const resolveReceiverNamespace = provider.createReceiverNamespaceResolver?.(scopes, index);
-  for (const parsed of parsedFiles) {
+  for (let fileIndex = firstFile; fileIndex < parsedFiles.length; fileIndex++) {
+    const parsed = parsedFiles[fileIndex];
+    const firstSite = parsed.referenceSites.findIndex(isReceiverSite);
+    if (firstSite === -1) continue;
     const namespaceCache = createNamespaceTargetCache(
       parsed,
       scopes,
@@ -1661,7 +1724,8 @@ function emitReceiverBoundCallsInPass(
     // Producer dependencies are local to the call's file. A source range is
     // attempted once initially, then only when a producer it awaited resolves.
     // This handles reverse capture order without rescanning the workspace.
-    const workQueue = options.selectedCalls === undefined ? undefined : [...parsed.referenceSites];
+    const workQueue =
+      options.selectedCalls === undefined ? undefined : parsed.referenceSites.slice(firstSite);
     const sites = workQueue ?? parsed.referenceSites;
     const waitingByProducer = new Map<string, Map<string, ReferenceSite>>();
     const waitForProducer = (producerKey: string, site: ReferenceSite): void => {
@@ -1676,9 +1740,9 @@ function emitReceiverBoundCallsInPass(
       waitingByProducer.delete(producerKey);
       for (const site of waiting.values()) workQueue?.push(site);
     };
-    for (const site of sites) {
-      if (site.kind !== 'call' && site.kind !== 'read' && site.kind !== 'write') continue;
-      if (site.explicitReceiver === undefined) continue;
+    for (let i = workQueue === undefined ? firstSite : 0; i < sites.length; i++) {
+      const site = sites[i];
+      if (!isReceiverSite(site)) continue;
       // Primaries and terminal suppressions are stable across dependency
       // replay. Revisit only consumers whose producer was not known yet.
       if (
@@ -2011,20 +2075,66 @@ function emitReceiverBoundCallsInPass(
             : options.selectedCalls?.get(selectedCallKey(parsed.filePath, producer.range));
         const returned =
           selected == null ? undefined : index.declaredReturnTypeByCallableId.get(selected.nodeId);
-        const returnedClass =
-          returned === undefined
+        // Index steps after the producer (`make()[0].m()`) read an element of
+        // its result: one `elementTypeOf` peel per step, or no type at all.
+        const declaredReturn =
+          returned === undefined ? undefined : (returned.declaredSpelling ?? returned.rawName);
+        const producedSpelling =
+          declaredReturn === undefined
             ? undefined
-            : resolveClassBindingForName(
-                returned.declaredAtScope,
-                returned.declaredSpelling ?? returned.rawName,
-                scopes,
-                provider.stripTypePreservingDecoration,
+            : elementAfterTrailingIndexSteps(
+                declaredReturn,
+                site.receiverChain,
+                provider.elementTypeOf,
+              );
+        // A peeled dotted element (`Outer.Inner[]` → `Outer.Inner`) is a
+        // qualified spelling written where the return type was declared, so it
+        // takes the provider's qualified route from that declaration, exactly as
+        // an indexed parameter, local or field of that spelling does; the
+        // route's refusal (`null`) is final, with no simple-name retry. Without
+        // the hook, or when it supplies no qualified spelling, the lookup is
+        // unchanged.
+        const qualifiedElement =
+          returned === undefined ||
+          producedSpelling === undefined ||
+          producedSpelling === declaredReturn ||
+          !producedSpelling.includes('.')
+            ? undefined
+            : classOfQualifiedTypeSpelling(
                 {
-                  purpose: 'type',
+                  rawName: producedSpelling,
+                  declaredSpelling: producedSpelling,
+                  declaredAtScope: returned.declaredAtScope,
+                  lookupPosition: returned.lookupPosition,
+                  lookupPurpose: 'type',
+                  source: 'annotation',
+                },
+                scopes,
+                provider.qualifiedTypeLookupSpelling,
+                {
                   position: returned.lookupPosition,
+                  purpose: 'type',
+                  onNameFallback,
                   qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
                 },
+                namespaceMemberVisible,
               );
+        const returnedClass =
+          returned === undefined || producedSpelling === undefined
+            ? undefined
+            : qualifiedElement === undefined
+              ? resolveClassBindingForName(
+                  returned.declaredAtScope,
+                  producedSpelling,
+                  scopes,
+                  provider.stripTypePreservingDecoration,
+                  {
+                    purpose: 'type',
+                    position: returned.lookupPosition,
+                    qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
+                  },
+                )
+              : (qualifiedElement ?? undefined);
         const resolved =
           producer === undefined
             ? resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, {
@@ -2033,10 +2143,7 @@ function emitReceiverBoundCallsInPass(
               })
             : returnedClass === undefined
               ? undefined
-              : {
-                  def: returnedClass,
-                  declaredSpelling: returned?.declaredSpelling ?? returned?.rawName,
-                };
+              : { def: returnedClass, declaredSpelling: producedSpelling };
         if (producer !== undefined && resolved === undefined) {
           // Defer without claiming the shared start-position key: the inner
           // free call may still need that key during this pass. Finalization
@@ -3084,13 +3191,7 @@ function emitReceiverBoundCallsInPass(
         );
         let ownerDef =
           qualifiedOwner === undefined
-            ? resolveClassBindingForName(
-                typeRef.declaredAtScope,
-                typeApplication ?? typeRef.rawName,
-                scopes,
-                undefined,
-                typeLookup,
-              )
+            ? classBindingOfSimpleType(typeRef, typeApplication ?? typeRef.rawName, typeLookup)
             : (qualifiedOwner ?? undefined);
         // `findClassBindingInScope(..., typeRef.rawName)` only works when
         // rawName is itself a class symbol reachable through scope bindings.
@@ -3106,22 +3207,19 @@ function emitReceiverBoundCallsInPass(
         // MANUFACTURED by erasing type arguments, where the file may never
         // have named it at all. The lookup above already answered that case on
         // grounds; re-asking it here without any would undo them.
-        const typeClaim = lookupNameClaim(typeRef.declaredAtScope, typeRef.rawName, scopes, {
-          position: typeRef.lookupPosition,
-          purpose: typeRef.lookupPurpose ?? 'type',
-        });
-        if (
-          ownerDef === undefined &&
-          qualifiedOwner !== null &&
-          typeApplication === undefined &&
-          !hasExplicitNameClaim(typeClaim, typeRef.rawName)
-        ) {
+        if (ownerDef === undefined && qualifiedOwner !== null && typeApplication === undefined) {
           const qnameIds = scopes.qualifiedNames.get(typeRef.rawName);
           if (qnameIds.length === 1) {
             const qdef = scopes.defs.get(qnameIds[0]!);
             if (qdef !== undefined && isClassLike(qdef.type)) {
-              ownerDef = qdef;
-              sourceBindingGrounded = false;
+              const claim = lookupNameClaim(typeRef.declaredAtScope, typeRef.rawName, scopes, {
+                position: typeRef.lookupPosition,
+                purpose: typeRef.lookupPurpose ?? 'type',
+              });
+              if (!hasExplicitNameClaim(claim, typeRef.rawName)) {
+                ownerDef = qdef;
+                sourceBindingGrounded = false;
+              }
             }
           }
         }

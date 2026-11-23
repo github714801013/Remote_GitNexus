@@ -778,6 +778,7 @@ function buildDefFromDeclarationMatch(
   // emits the marker, and both `true` and `false` are verdicts (see
   // `SymbolDefinition.isExported`). Absent stays absent.
   const isExported = parseBooleanCapture(match['@declaration.is-exported']);
+  const isDefaultExport = parseBooleanCapture(match['@declaration.is-default-export']);
   const graphPosition = match['@declaration.graph-position']?.range;
 
   return {
@@ -803,6 +804,7 @@ function buildDefFromDeclarationMatch(
     ...(isDeleted === true ? { isDeleted: true } : {}),
     ...(isSynthetic === true ? { isSynthetic: true } : {}),
     ...(isExported !== undefined ? { isExported } : {}),
+    ...(isDefaultExport === true ? { isDefaultExport: true } : {}),
   };
 }
 
@@ -1794,9 +1796,23 @@ function pass7CollectCallResultAssignments(
     const call = match['@call-result-assignment.call'];
     const lhs = match['@call-result-assignment.lhs'];
     if (call === undefined || lhs === undefined || !nonEmpty(lhs.text)) continue;
-    const inScope = positionIndex.atPosition(filePath, call.range.startLine, call.range.startCol);
+    // The binding belongs to the scope that declares the assigned name. That
+    // is the call's scope unless the provider anchors a copy elsewhere (an
+    // alias in a nested block that still carries an outer call's result).
+    const anchor = match['@call-result-assignment.scope'] ?? call;
+    const inScope = positionIndex.atPosition(
+      filePath,
+      anchor.range.startLine,
+      anchor.range.startCol,
+    );
     if (inScope === undefined) continue;
-    out.push({ callSite: call.range, inScope, lhs: lhs.text });
+    const element = match['@call-result-assignment.element']?.text;
+    out.push({
+      callSite: call.range,
+      inScope,
+      lhs: lhs.text,
+      ...(nonEmpty(element) ? { element } : {}),
+    });
   }
 }
 
@@ -1998,6 +2014,10 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@declaration.type-parameters',
   '@declaration.is-explicit',
   '@declaration.is-deleted',
+  // Synthesized on the HOC default-export function node itself, the same span as
+  // its `@declaration.function` anchor; listing it keeps the anchor choice from
+  // depending on capture key order.
+  '@declaration.is-default-export',
 ]);
 
 /**

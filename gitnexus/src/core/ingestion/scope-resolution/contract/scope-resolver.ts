@@ -287,6 +287,7 @@ import type { SourceBindingRecorder } from '../source-binding-resolution.js';
 import type {
   NameLookupOptions,
   BindingRef,
+  CallResultAssignmentSite,
   Callsite,
   ConstraintContext,
   ParsedFile,
@@ -972,6 +973,36 @@ export interface ScopeResolver {
   readonly elementTypeOf?: (containerType: string, via: ElementAccessRoute) => string | undefined;
 
   /**
+   * The type of an element reached from a call's result: a call-result
+   * assignment whose `element` names a route this provider emitted (an
+   * iteration variable over a returned container, say). Called only with the
+   * exactly selected callee and its declared return type, so the answer can
+   * depend on what that return type meant where it was written. `undefined`,
+   * or no hook, leaves the name unbound; such sites are skipped when no exact
+   * callee selection exists.
+   */
+  readonly callResultElementType?: (
+    callee: SymbolDefinition,
+    returned: TypeRef,
+    route: string,
+    scopes: ScopeResolutionIndexes,
+  ) => TypeRef | undefined;
+
+  /**
+   * Whether an extracted call-result assignment takes part in this run. A
+   * provider may extract a site that stands only where its own validation
+   * (`populateNamespaceSiblings`, `populateRangeBindings`) removed another
+   * binding it extracted for the same name. Consulted once per site after
+   * those hooks and before any call-result binding is cleared or applied; a
+   * site it refuses neither clears that binding nor holds back a receiver
+   * read through it. No hook: every site takes part.
+   */
+  readonly callResultAssignmentApplies?: (
+    assignment: CallResultAssignmentSite,
+    scopes: ScopeResolutionIndexes,
+  ) => boolean;
+
+  /**
    * Collapse member-call CALLS edges by `(caller, target)` rather
    * than per-site. Default `false` — scope-resolution's contract
    * invariant is per-site dedup.
@@ -1019,6 +1050,13 @@ export interface ScopeResolver {
    * leave it off. Forwarded to `FinalizeHooks.namedImportsBindTopLevelOnly`.
    */
   readonly namedImportsBindTopLevelOnly?: boolean;
+
+  /**
+   * Export names `export * from M` never carries into the re-exporting
+   * module, although `M` publishes them through `moduleExports` — ECMAScript's
+   * `default`. Forwarded to `FinalizeHooks.wildcardReexportExcludedNames`.
+   */
+  readonly wildcardReexportExcludedNames?: ReadonlySet<string>;
 
   /**
    * Veto for a single `allowGlobalFreeCallFallback` guess.
@@ -1277,10 +1315,13 @@ export interface ScopeResolver {
    * per language — the receiver typing here changed nothing for them),
    * so they stay unwired rather than carrying a redundant declaration.
    *
-   * Only affects receiver TYPING. Which node a construction call links
-   * to is a separate question, owned by `constructorCallTargetsClass`.
-   * Path-syntax constructors (Rust `Foo::new(x)`) are not covered — they
-   * are not member calls and never reach this resolver.
+   * `keyword` and `selector` only affect receiver TYPING. `bare` also links
+   * the call itself: a free call whose name binds exactly one class, and no
+   * callable, emits a CALLS edge to that class (#3950). Which node a
+   * construction call links to is a separate question, owned by
+   * `constructorCallTargetsClass`. Path-syntax constructors (Rust
+   * `Foo::new(x)`) are not covered — they are not member calls and never
+   * reach this resolver.
    */
   readonly constructionSyntax?: {
     /** A free call naming a class constructs it: `Service(db)`. */
@@ -1317,7 +1358,7 @@ export interface ScopeResolver {
    * A predicate rather than a flag so the language decides WHICH calls are
    * type applications, for example by its naming convention for types.
    *
-   * Only affects receiver TYPING, like `constructionSyntax`.
+   * Only affects receiver TYPING.
    * Default: undefined (no call is a type application).
    */
   readonly isTypeApplicationCall?: (callee: string) => boolean;
@@ -1530,6 +1571,10 @@ export interface ScopeResolver {
    * hook is strictly additive and never removes an edge the prior tiers
    * would have produced.
    *
+   * By default a lexical NAME CLAIM (`lexicalNames`: a parameter or a local of
+   * the same name) still blocks the call before this hook runs. A provider
+   * opts into the stronger ordering with `qualifiedFreeCallOutranksNameClaim`.
+   *
    * Languages whose qualified calls carry a value/type receiver (`x.foo()`,
    * `Type::foo()`) are served by the receiver-bound-calls pass and leave
    * this undefined.
@@ -1548,6 +1593,18 @@ export interface ScopeResolver {
     workspaceIndex: WorkspaceResolutionIndex,
     allFilePaths: ReadonlySet<string>,
   ) => SymbolDefinition | undefined;
+
+  /**
+   * Opt-in for providers whose `resolveQualifiedFreeCall` reads a path that
+   * cannot be a local binding (a module-qualified path such as `pkg::fn`). When `true`,
+   * `emitFreeCallFallback` runs the hook BEFORE the lexical name-claim block,
+   * and a defined result for a site with `rawQualifiedName` bypasses that
+   * block: the written path names the module, so a local binding of the bare
+   * tail (a parameter, a `let`, a loop variable) cannot be what it means.
+   * Absent or `false`, the hook runs after the block exactly as before, so a
+   * provider that does not set this sees no change in its graph.
+   */
+  readonly qualifiedFreeCallOutranksNameClaim?: boolean;
 
   /**
    * Optional resolver for a qualified CALLEE TEXT whose path syntax only the
@@ -1748,7 +1805,9 @@ export interface ScopeResolver {
   /** Source identity of a call whose result is this site's immediate receiver.
    * Captured from the AST, never inferred by comparing expression strings.
    * Enables typing from the selected compile-time declaration; an unresolved
-   * producer must not fall back to a name-based return-type guess. */
+   * producer must not fall back to a name-based return-type guess. A producer
+   * returned for a receiver chain that ends in index steps (`make()[0].m()`)
+   * is read through `elementTypeOf`, once per trailing index step. */
   readonly receiverCallSite?: (
     callsite: ReferenceSite,
     scopes: ScopeResolutionIndexes,

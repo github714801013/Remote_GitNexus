@@ -1,6 +1,6 @@
 {
   "name": "gitnexus",
-  "version": "1.6.13-rc.231",
+  "version": "1.6.13-rc.251",
   "description": "Graph-powered code intelligence for AI agents. Index any codebase, query via MCP or CLI.",
   "author": "Abhigyan Patwari",
   "license": "PolyForm-Noncommercial-1.0.0",
@@ -63,6 +63,7 @@
     "test:coverage": "vitest run --coverage",
     "test:cross-platform": "tsx scripts/run-cross-platform.ts",
     "test:benchmarks": "node --import tsx scripts/run-benchmarks.ts",
+    "bench:java-ingestion": "node bench/java-ingestion/measure.mjs --check",
     "test:dupes": "node --import tsx tools/test-dupes/test-dupes.ts",
     "test:mutation:prepare": "node --import tsx tools/mutation/prepare/prepare.ts",
     "test:mutation:run": "node --import tsx tools/mutation/driver/run-scope.ts",
@@ -82,6 +83,7 @@
     "version": "node scripts/sync-plugin-manifests.mjs"
   },
   "dependencies": {
+    "@eagleoutice/tree-sitter-r": "1.1.2",
     "@ladybugdb/core": "0.22.0",
     "@modelcontextprotocol/sdk": "^1.0.0",
     "@scarf/scarf": "^1.4.0",
@@ -122,6 +124,9 @@
     "tree-sitter-rust": "0.24.0",
     "tree-sitter-typescript": "0.23.2",
     "uuid": "^14.0.0"
+  },
+  "optionalDependencies": {
+    "chokidar-v6": "npm:chokidar@^6.0.0"
   },
   "gitnexusEmbeddingStack": {
     "@huggingface/transformers": "^4.1.0",
@@ -168,6 +173,7 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "bundleDependencies": [
+    "@eagleoutice/tree-sitter-r",
     "tree-sitter",
     "tree-sitter-c-sharp",
     "tree-sitter-cpp",
