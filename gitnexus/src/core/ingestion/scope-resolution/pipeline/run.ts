@@ -486,6 +486,10 @@ function preEmitInheritanceEdges(
     // walk per qualified site (#1982 perf). Both need the same enclosing class.
     const callerClass = findEnclosingClassDef(site.inScope, scopes);
     if (callerClass === undefined) continue;
+    if (site.unresolvedInheritanceBase) {
+      unresolvedInheritanceByClass.add(callerClass.nodeId);
+      continue;
+    }
 
     const targetDef =
       resolveInheritanceBaseInScope(
@@ -1260,11 +1264,16 @@ export function runScopeResolution(
   // disk seal can reclaim them. Byte-identical: the view returns the same Scope
   // the resident tree holds (or a value-identical revived one in disk mode).
   const methodDispatch = buildPopulatedMethodDispatch(mroByClassDefId, extendsOnlyMroByClassDefId);
+  const moduleExports = finalized.moduleExports;
+  let namespaceExports = provider.namespaceExportsFromModuleExports
+    ? provider.moduleExports
+    : undefined;
+  if (moduleExports !== undefined) {
+    namespaceExports = (file) => moduleExports.values(file.filePath);
+  }
   const workspaceIndex = buildWorkspaceResolutionIndex(parsedFiles, finalized.scopeTree, {
     stripTypePreservingDecoration: provider.stripTypePreservingDecoration,
-    namespaceExports: provider.namespaceExportsFromModuleExports
-      ? provider.moduleExports
-      : undefined,
+    namespaceExports,
   });
   logHeapProbe('sr-post-workspaceIndex', `lang=${provider.language}`);
 
@@ -1325,6 +1334,7 @@ export function runScopeResolution(
   const tRangeBindStart = PROF ? process.hrtime.bigint() : 0n;
   if (provider.populateRangeBindings !== undefined) {
     provider.populateRangeBindings(parsedFiles, indexes, {
+      model: input.model,
       fileContents: getFileContents(),
       treeCache,
     });
@@ -1648,6 +1658,7 @@ export function runScopeResolution(
           resolveQualifiedFreeCall: provider.resolveQualifiedFreeCall,
           qualifiedFreeCallOutranksNameClaim: provider.qualifiedFreeCallOutranksNameClaim,
           resolveUnqualifiedCall: provider.resolveUnqualifiedCall,
+          resolveConstructorCall: provider.resolveConstructorCall,
           selectedCalls,
           onSelectedCall,
           conversionRankFn: provider.conversionRankFn,
@@ -2386,7 +2397,32 @@ export function runScopeResolution(
 
   logHeapProbe('sr-end', `lang=${provider.language} parsedFiles=${emitParsedFiles.length}`);
 
-  for (const outcome of resolutionOutcomes) input.recordResolutionOutcome?.(outcome);
+  for (const [i, outcome] of resolutionOutcomes.entries()) {
+    if (
+      provider.externalCallTarget &&
+      outcome.kind === 'suppressed' &&
+      outcome.siteKind === 'call' &&
+      outcome.range &&
+      outcome.candidateIds.length === 0 &&
+      (outcome.reason === 'receiver-unresolved' || outcome.reason === 'receiver-type-unresolved')
+    ) {
+      const target = provider.externalCallTarget(
+        outcome.filePath,
+        outcome.name,
+        outcome.range,
+        indexes,
+        input.model,
+      );
+      if (target !== undefined) {
+        resolutionOutcomes[i] = {
+          ...outcome,
+          reason: 'external-call-target',
+          externalTarget: target,
+        };
+      }
+    }
+    input.recordResolutionOutcome?.(resolutionOutcomes[i]!);
+  }
   input.onResolved?.({
     parsedFiles: emitParsedFiles,
     indexes,

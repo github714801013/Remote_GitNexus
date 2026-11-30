@@ -7,6 +7,7 @@ Generate LLM-powered documentation from your knowledge graph:
 ```bash
 # Requires an LLM API key (MINIMAX_API_KEY, ANTHROPIC_API_KEY, GITNEXUS_API_KEY or OPENAI_API_KEY)
 gitnexus wiki
+gitnexus wiki src/features     # a file uses its folder; a folder without an index of its own uses the repository's index
 gitnexus wiki --api-key <key>  # or pass the key on the command line
 
 # Use a custom model or provider (default model: MiniMax-M3)
@@ -70,6 +71,9 @@ only for Azure: `--provider azure` or an Azure OpenAI base URL.
 `module_tree.json` in the wiki output folder, and asks whether to continue. Answer `edit` to
 open the file in `$EDITOR` (or `$VISUAL`, else `vi`) and generate pages from the edited tree,
 or `n` to stop. In a non-interactive shell, generation continues without asking.
+
+Wiki generation uses a system Git installation to compare revisions. If Git is installed
+elsewhere, set `GITNEXUS_WIKI_GIT_PATH` to the absolute path of your trusted Git executable.
 
 `--force` groups the files into modules again before regenerating every page, unless
 `module_tree.json` was edited since the last generation; an edit is used for the next
