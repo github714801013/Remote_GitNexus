@@ -94,7 +94,13 @@ describe('staleness from one relationship query (#3127)', () => {
         { counts: '0\t0\n', status: 'current', isStale: false, commitsBehind: 0 },
         { counts: '2\t0\n', status: 'diverged', isStale: true, commitsBehind: 0 },
         { counts: '0\t3\n', status: 'behind', isStale: true, commitsBehind: 3 },
-        { counts: '2\t3\n', status: 'behind', isStale: true, commitsBehind: 3 },
+        {
+          counts: '2\t3\n',
+          status: 'diverged',
+          isStale: true,
+          commitsBehind: 3,
+          commitsIndexedOnly: 2,
+        },
       ])('reports $status from $counts in one process', async ({ counts, ...expected }) => {
         plan.counts = counts;
 

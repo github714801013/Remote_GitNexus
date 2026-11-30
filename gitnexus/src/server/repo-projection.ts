@@ -11,9 +11,11 @@
  */
 import {
   stalenessPayload,
+  type IndexedRef,
   type StalenessInfo,
   type StalenessPayload,
 } from '../core/staleness-status.js';
+import type { MetadataConflict } from '../core/staleness-descriptor.js';
 import type { ContentRetention, RepoMeta } from '../storage/repo-meta.js';
 import type { RegistryEntry } from '../storage/repo-manager.js';
 import { publicRepoId } from './public-repo-id.js';
@@ -34,10 +36,14 @@ export interface RepoProjectionSource {
  * current; `unknown` is included via `includeUnknown`. Otherwise
  * `staleness.status` says what git could establish: `behind` with the counted
  * `commitsBehind`; `diverged` when HEAD has provably moved off the indexed
- * commit but the history needed to count the gap is gone — the state a
- * branch-pinned `url` clone reaches once git prunes the commit a failed
- * re-index left behind; or `unknown` when the repository could not be
- * measured at all.
+ * commit — the histories moved on both sides (`commitsIndexedOnly`), the index
+ * was built from another branch (`branchMismatch`), or the history needed to
+ * count the gap is gone (the state a branch-pinned `url` clone reaches once git
+ * prunes the commit a failed re-index left behind); or `unknown` when the
+ * repository could not be measured at all.
+ *
+ * `metadataConflict` carries the registry-side values when the registry and the
+ * index metadata disagree; it is passed through only when non-empty.
  *
  * Hot read tools (`query`/`context`/`impact`/`cypher`) use the ref-carrying
  * form: they emit `unknown` (and `current`) with `branch?`/`lastCommit`/
@@ -46,16 +52,29 @@ export interface RepoProjectionSource {
  * All of it measures the index against the local working tree — the same thing
  * `gitnexus status` and MCP `list_repos` measure — not against the remote.
  */
-export const stalenessField = (info: StalenessInfo): { staleness?: StalenessPayload } => {
-  const staleness = stalenessPayload(info, { includeUnknown: true });
+export const stalenessField = (
+  info: StalenessInfo,
+  metadataConflict?: MetadataConflict,
+): { staleness?: StalenessPayload } => {
+  const staleness = stalenessPayload(info, {
+    includeUnknown: true,
+    ...(metadataConflict ? { metadataConflict } : {}),
+  });
   return staleness ? { staleness } : {};
 };
 
-/** One entry of `GET /api/repos`. */
+/**
+ * One entry of `GET /api/repos`.
+ *
+ * `index` is the descriptor of the index actually loaded for this repo; it
+ * overrides the registry's `branch` / `lastCommit` / `indexedAt` and carries
+ * the registry-side conflict when the two records disagree.
+ */
 export const projectRepoListEntry = (
   entry: RegistryEntry,
   staleness: StalenessInfo,
   source: RepoProjectionSource,
+  index?: { ref: IndexedRef; metadataConflict?: MetadataConflict },
 ) => ({
   // Matches `repoId` on analyze job views / SSE terminal frames.
   id: publicRepoId(entry.path),
@@ -63,8 +82,8 @@ export const projectRepoListEntry = (
   path: entry.path,
   repoPath: entry.path,
   storagePath: entry.storagePath,
-  indexedAt: entry.indexedAt,
-  lastCommit: entry.lastCommit,
+  indexedAt: index?.ref.indexedAt ?? entry.indexedAt,
+  lastCommit: index?.ref.lastCommit ?? entry.lastCommit,
   stats: entry.stats,
   contentRetention: source.contentRetention,
   sourceAvailable: source.sourceAvailable,
@@ -72,9 +91,9 @@ export const projectRepoListEntry = (
   // over HTTP, because a branch-pinned analyze now gets its own entry and the
   // only other way to tell two entries apart is to parse the clone-directory
   // slug — a layout detail, not an API contract.
-  branch: entry.branch,
+  branch: index?.ref.branch ?? entry.branch,
   branches: entry.branches,
-  ...stalenessField(staleness),
+  ...stalenessField(staleness, index?.metadataConflict),
 });
 
 /**

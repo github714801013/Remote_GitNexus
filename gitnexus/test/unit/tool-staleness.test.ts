@@ -215,4 +215,25 @@ describe('stalenessPayload with a ref (#3291)', () => {
       measuredAgainst: 'HEAD',
     });
   });
+
+  it('carries the registry-side conflict beside the loaded index ref (T07)', () => {
+    const conflict = {
+      registryLastCommit: 'r'.repeat(40),
+      registryBranch: 'main',
+      registryIndexedAt: '2026-09-01T00:00:00Z',
+    };
+    expect(
+      attachToolStaleness({ ok: true }, CURRENT, REF, conflict),
+    ).toEqual({
+      ok: true,
+      staleness: {
+        status: 'current',
+        branch: 'feature/x',
+        lastCommit: REF.lastCommit,
+        indexedAt: REF.indexedAt,
+        measuredAgainst: 'HEAD',
+        metadataConflict: conflict,
+      },
+    });
+  });
 });
