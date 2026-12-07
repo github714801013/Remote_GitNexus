@@ -6,8 +6,10 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'path';
+import { buildGitEnv } from './git-auth.js';
 import { readRegistry, type RegistryEntry, type CwdMatch } from '../storage/repo-manager.js';
 import { findGitRootByDotGit, getCurrentCommit, getRemoteUrl } from '../storage/git.js';
+import { classifyStaleness, toStalenessInfo } from './staleness-descriptor.js';
 import type { StalenessInfo } from './staleness-status.js';
 
 // The status/payload types and helpers live in the pure `staleness-status.ts`
@@ -41,15 +43,36 @@ const DIVERGED_HINT =
 const REGRESSED_HINT =
   '⚠️ Index is not at HEAD — the indexed commit is not reachable from the checked-out commit (the working tree may have checked out an older commit, or a different line of history). Run the CLI command `npx gitnexus analyze` from the repository directory to update.';
 
+const branchMismatchHint = (indexBranch: string, headBranch: string): string =>
+  `⚠️ Index was built from branch "${indexBranch}" but the checkout is on "${headBranch}". The commit counts compare two different branch histories. Run the CLI command \`npx gitnexus analyze\` from the indexed branch to update.`;
+
+const divergentHistoryHint = (indexedOnly: number, headOnly: number): string =>
+  `⚠️ Index and HEAD have diverged: the index has ${indexedOnly} commit${indexedOnly > 1 ? 's' : ''} not in HEAD, and HEAD has ${headOnly} commit${headOnly > 1 ? 's' : ''} not in the index. Run the CLI command \`npx gitnexus analyze\` from the repository directory to update.`;
+
 const unknown = (): StalenessInfo => ({ isStale: false, commitsBehind: 0, status: 'unknown' });
 
-// Called only once a positive HEAD-only count is in hand.
-const behind = (commitsBehind: number): StalenessInfo => ({
-  isStale: true,
-  commitsBehind,
-  hint: behindHint(commitsBehind),
-  status: 'behind',
-});
+export interface RemoteSyncInfo {
+  checked: boolean;
+  reset: boolean;
+  localCommit?: string;
+  remoteCommit?: string;
+  upstreamRef?: string;
+  reason?: string;
+}
+
+const gitOutput = async (
+  args: string[],
+  repoPath: string,
+  url?: string,
+): Promise<string> => {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd: repoPath,
+    encoding: 'utf-8',
+    windowsHide: true,
+    env: buildGitEnv(process.env, { url }),
+  });
+  return stdout.trim();
+};
 
 /**
  * `rev-list` could not answer. Asking for HEAD alone needs no history walk and
@@ -58,8 +81,19 @@ const behind = (commitsBehind: number): StalenessInfo => ({
  * prints the indexed SHA, so the index is at HEAD however `rev-list` failed. The
  * historical fail-open values are kept either way; only `status` differs.
  */
-const fromHead = (head: string | null, lastCommit: string): StalenessInfo => {
+const fromHead = (
+  head: string | null,
+  lastCommit: string,
+  indexBranch?: string,
+  headBranch?: string,
+): StalenessInfo => {
   if (!head) return unknown();
+  if (indexBranch && headBranch && indexBranch !== headBranch) {
+    return toStalenessInfo(
+      classifyStaleness({ indexedOnly: 0, headOnly: 0, indexBranch, headBranch }),
+      { hint: branchMismatchHint(indexBranch, headBranch), indexBranch, headBranch },
+    );
+  }
   if (head === lastCommit) return { isStale: false, commitsBehind: 0, status: 'current' };
   return { isStale: false, commitsBehind: 0, hint: DIVERGED_HINT, status: 'diverged' };
 };
@@ -68,20 +102,34 @@ const fromHead = (head: string | null, lastCommit: string): StalenessInfo => {
  * `rev-list --left-right --count lastCommit...HEAD` measures both sides in
  * one process, so a later HEAD change cannot mix two snapshots. The left
  * count identifies a rollback even when the HEAD-only (right) count is 0.
- * Positive right counts keep the existing `behind` behavior, including when
- * both sides have commits (divergent branches or a re-shallowed clone).
+ * 两侧都有提交、或索引分支与 checkout 分支不同时统一报 diverged，
+ * 并保留右计数（commitsBehind）与左计数（commitsIndexedOnly）。
  */
-const fromCounts = (output: string): StalenessInfo => {
+const fromCounts = (
+  output: string,
+  indexBranch?: string,
+  headBranch?: string,
+): StalenessInfo => {
   const counts = /^(\d+)\s+(\d+)$/.exec(output.trim());
   if (!counts) return unknown();
   const indexedOnly = Number(counts[1]);
   const headOnly = Number(counts[2]);
   if (!Number.isSafeInteger(indexedOnly) || !Number.isSafeInteger(headOnly)) return unknown();
-  if (headOnly > 0) return behind(headOnly);
-  if (indexedOnly > 0) {
-    return { isStale: true, commitsBehind: 0, hint: REGRESSED_HINT, status: 'diverged' };
-  }
-  return { isStale: false, commitsBehind: 0, status: 'current' };
+  const classification = classifyStaleness({ indexedOnly, headOnly, indexBranch, headBranch });
+  const hint = classification.branchMismatch
+    ? branchMismatchHint(indexBranch!, headBranch!)
+    : classification.status === 'behind'
+      ? behindHint(headOnly)
+      : classification.status === 'diverged'
+        ? headOnly > 0
+          ? divergentHistoryHint(indexedOnly, headOnly)
+          : REGRESSED_HINT
+        : undefined;
+  return toStalenessInfo(classification, {
+    hint,
+    indexBranch: classification.branchMismatch ? indexBranch : undefined,
+    headBranch: classification.branchMismatch ? headBranch : undefined,
+  });
 };
 
 const readHeadSync = (repoPath: string): string | null => {
@@ -114,12 +162,56 @@ const readHeadAsync = async (repoPath: string): Promise<string | null> => {
   }
 };
 
+/** detached HEAD 的 `--abbrev-ref` 输出就是 "HEAD"，不能当作分支名。 */
+const parseHeadBranch = (stdout: string): string | undefined => {
+  const branch = stdout.trim();
+  return branch && branch !== 'HEAD' ? branch : undefined;
+};
+
+const readHeadBranchSync = (repoPath: string): string | undefined => {
+  try {
+    return parseHeadBranch(
+      execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+        cwd: repoPath,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        timeout: STALENESS_TIMEOUT_MS,
+      }),
+    );
+  } catch {
+    return undefined;
+  }
+};
+
+/** 有界读取 checkout 分支；detached HEAD 返回 undefined，避免伪造分支名。 */
+const readHeadBranchAsync = async (repoPath: string): Promise<string | undefined> => {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: repoPath,
+      encoding: 'utf-8',
+      windowsHide: true,
+      timeout: STALENESS_TIMEOUT_MS,
+    });
+    return parseHeadBranch(stdout);
+  } catch {
+    return undefined;
+  }
+};
+
 /**
  * Check how many commits the index is behind HEAD (synchronous; uses git CLI).
+ * 传入 indexBranch 时会额外读取 checkout 分支，用于识别分支不一致。
  */
-export function checkStaleness(repoPath: string, lastCommit: string): StalenessInfo {
+export function checkStaleness(
+  repoPath: string,
+  lastCommit: string,
+  indexBranch?: string,
+): StalenessInfo {
   // No recorded commit is not "at HEAD": there is nothing to measure against.
   if (!lastCommit) return unknown();
+  // 仅在调用方给出索引分支时才多读一次 HEAD 分支，未传分支的既有调用保持不变。
+  const headBranch = indexBranch ? readHeadBranchSync(repoPath) : undefined;
   try {
     const result = execFileSync(
       'git',
@@ -132,9 +224,9 @@ export function checkStaleness(repoPath: string, lastCommit: string): StalenessI
       },
     );
 
-    return fromCounts(result);
+    return fromCounts(result, indexBranch, headBranch);
   } catch {
-    return fromHead(readHeadSync(repoPath), lastCommit);
+    return fromHead(readHeadSync(repoPath), lastCommit, indexBranch, headBranch);
   }
 }
 
@@ -142,8 +234,11 @@ export function checkStaleness(repoPath: string, lastCommit: string): StalenessI
 export async function checkStalenessAsync(
   repoPath: string,
   lastCommit: string,
+  indexBranch?: string,
 ): Promise<StalenessInfo> {
   if (!lastCommit) return unknown();
+  // 仅在调用方给出索引分支时才多读一次 HEAD 分支，未传分支的既有调用保持不变。
+  const branchProbe = indexBranch ? readHeadBranchAsync(repoPath) : Promise.resolve(undefined);
   try {
     // Note: promisified execFile captures stdout/stderr by default (no stdio option needed,
     // unlike the sync variant which requires explicit stdio: ['pipe','pipe','pipe']).
@@ -165,12 +260,64 @@ export async function checkStalenessAsync(
       },
     );
 
-    return fromCounts(stdout);
+    return fromCounts(stdout, indexBranch, await branchProbe);
   } catch (err) {
     // A rev-list that timed out means the working tree is not answering. Asking
     // it again for HEAD would only double the bound #3232 put on a hung mount.
     if ((err as { killed?: boolean }).killed) return unknown();
-    return fromHead(await readHeadAsync(repoPath), lastCommit);
+    return fromHead(await readHeadAsync(repoPath), lastCommit, indexBranch, await branchProbe);
+  }
+}
+
+/**
+ * 检查索引项目当前分支的 upstream，并在远端有更新时强制同步工作树。
+ * 不执行 git clean，因此未跟踪文件会被保留；失败时返回降级结果。
+ */
+export async function syncWithUpstream(repoPath: string): Promise<RemoteSyncInfo> {
+  try {
+    const upstreamRef = await gitOutput(
+      ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'],
+      repoPath,
+    );
+    const separator = upstreamRef.indexOf('/');
+    if (separator <= 0 || separator === upstreamRef.length - 1) {
+      return { checked: false, reset: false, reason: 'upstream ref is unavailable' };
+    }
+
+    const remote = upstreamRef.slice(0, separator);
+    const branch = upstreamRef.slice(separator + 1);
+    const remoteUrl = await gitOutput(['remote', 'get-url', remote], repoPath);
+    const remoteCommit = await gitOutput(
+      ['ls-remote', remote, `refs/heads/${branch}`],
+      repoPath,
+      remoteUrl,
+    );
+    const remoteHash = remoteCommit.split(/\s+/)[0];
+    if (!/^[0-9a-f]{40}$/i.test(remoteHash)) {
+      return { checked: false, reset: false, upstreamRef, reason: 'remote branch was not found' };
+    }
+
+    const localCommit = await gitOutput(['rev-parse', 'HEAD'], repoPath);
+    if (localCommit === remoteHash) {
+      return { checked: true, reset: false, localCommit, remoteCommit: remoteHash, upstreamRef };
+    }
+
+    await gitOutput(['fetch', '--prune', remote], repoPath, remoteUrl);
+    await gitOutput(['reset', '--hard', upstreamRef], repoPath, remoteUrl);
+    const syncedCommit = await gitOutput(['rev-parse', 'HEAD'], repoPath);
+    return {
+      checked: true,
+      reset: syncedCommit === remoteHash,
+      localCommit,
+      remoteCommit: remoteHash,
+      upstreamRef,
+    };
+  } catch (error) {
+    return {
+      checked: false,
+      reset: false,
+      reason: error instanceof Error ? error.message : 'remote sync failed',
+    };
   }
 }
 

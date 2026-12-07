@@ -1,5 +1,7 @@
 import path from 'node:path';
 import type { LocalBackend, McpToolCallContext } from './local/local-backend.js';
+import { getAllowedEnvironments } from '../config/environment-policy.js';
+import { INVALID_QUERY_REPOSITORY_MESSAGE } from './local/local-backend.js';
 import { parseQueryRepositories } from './local/multi-repo-query.js';
 import { scrubGroupDescription } from './read-only-policy.js';
 import type { GITNEXUS_TOOLS } from './tools.js';
@@ -8,6 +10,8 @@ type GitNexusTool = (typeof GITNEXUS_TOOLS)[number];
 
 const CANONICAL_ALLOWED = 'GITNEXUS_MCP_ALLOWED_REPOS';
 const CANONICAL_DEFAULT = 'GITNEXUS_MCP_DEFAULT_REPO';
+const NO_SCOPE_REPOSITORIES_MESSAGE =
+  'No repositories match the MCP request scope available through this server.';
 
 interface RawRepositoryPolicy {
   allowed?: string[];
@@ -18,6 +22,70 @@ interface ResolvedRepository {
   name: string;
   path: string;
   pathKey: string;
+}
+
+export interface McpRequestScopeHeaders {
+  projects?: string | readonly string[];
+  env?: string | readonly string[];
+}
+
+type RequestEnvironment = string;
+
+function repositoryNameForEnvironment(project: string, environment: RequestEnvironment): string {
+  return environment === 'pro' ? project : `${environment}-${project}`;
+}
+
+function repositoryMatchesEnvironment(
+  repositoryName: string,
+  environment: RequestEnvironment,
+  configuredEnvironments: readonly RequestEnvironment[],
+): boolean {
+  const normalized = repositoryName.toLowerCase();
+  if (environment !== 'pro') return normalized.startsWith(`${environment}-`);
+  return !configuredEnvironments
+    .filter((configuredEnvironment) => configuredEnvironment !== 'pro')
+    .some((configuredEnvironment) => normalized.startsWith(`${configuredEnvironment}-`));
+}
+
+function parseRequestHeaderList(
+  value: string | readonly string[] | undefined,
+  headerName: 'projects' | 'env',
+): string[] | undefined {
+  if (value === undefined) return undefined;
+  const rawValues = Array.isArray(value) ? value : [value];
+  const entries = rawValues.flatMap((item) => item.split(','));
+  if (entries.length === 0 || entries.some((entry) => entry.trim() === '')) {
+    throw new Error(`MCP ${headerName} header contains an empty value.`);
+  }
+  return entries.map((entry) => entry.trim().toLowerCase());
+}
+
+function validateRequestScope(
+  headers: McpRequestScopeHeaders,
+): {
+  projects?: string[];
+  env?: RequestEnvironment[];
+  allowedEnvironments: RequestEnvironment[];
+} | undefined {
+  const projects = parseRequestHeaderList(headers.projects, 'projects');
+  const env = parseRequestHeaderList(headers.env, 'env');
+  if (projects === undefined && env === undefined) return undefined;
+  const allowedEnvironments = getAllowedEnvironments();
+
+  for (const project of projects ?? []) {
+    if (project === '*') {
+      throw new Error('MCP projects header contains an invalid wildcard value.');
+    }
+  }
+  for (const environment of env ?? []) {
+    if (environment === '*') {
+      throw new Error('MCP env header contains an invalid wildcard value.');
+    }
+    if (!allowedEnvironments.includes(environment)) {
+      throw new Error('MCP env header contains an unknown environment: ' + environment + '.');
+    }
+  }
+  return { projects, env: env as RequestEnvironment[] | undefined, allowedEnvironments };
 }
 
 function configuredValue(
@@ -85,6 +153,30 @@ function unavailableRepositoryError(): Error {
   return new Error('Repository is not available through this MCP server.');
 }
 
+function isEmptyQueryRepository(repo: unknown): boolean {
+  return repo === '' || (Array.isArray(repo) && repo.length === 0);
+}
+
+function omitRepository(
+  params: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!params) return params;
+  const { repo: _repo, ...rest } = params;
+  return rest;
+}
+
+function emptyAuthorizedQueryResult(): Record<string, unknown> {
+  return {
+    repos: [],
+    processes: [],
+    process_symbols: [],
+    definitions: [],
+    per_repo: [],
+    partial: false,
+    warnings: [{ code: 'no_authorized_repos' }],
+  };
+}
+
 export class McpRepositoryPolicy {
   readonly restricted: boolean;
   readonly configured: boolean;
@@ -123,6 +215,51 @@ export class McpRepositoryPolicy {
     );
   }
 
+  forRequestScope(headers: McpRequestScopeHeaders): McpRepositoryPolicy {
+    const scope = validateRequestScope(headers);
+    if (!scope) return this;
+
+    const environments = scope.env ?? scope.allowedEnvironments;
+    const requestedNames = new Set<string>();
+    if (scope.projects) {
+      for (const project of scope.projects) {
+        for (const environment of environments) {
+          requestedNames.add(repositoryNameForEnvironment(project, environment));
+        }
+      }
+    } else {
+      for (const repo of this.registry) {
+        if (
+          environments.some((environment) =>
+            repositoryMatchesEnvironment(repo.name, environment, scope.allowedEnvironments),
+          )
+        ) {
+          requestedNames.add(repo.name.toLowerCase());
+        }
+      }
+    }
+
+    const registeredNames = new Set(this.registry.map((repo) => repo.name.toLowerCase()));
+    if (scope.projects && ![...requestedNames].some((name) => registeredNames.has(name))) {
+      throw new Error('MCP projects header contains an unknown project: ' + scope.projects.join(', ') + '.');
+    }
+
+    const allowed = this.registry.filter(
+      (repo) =>
+        requestedNames.has(repo.name.toLowerCase()) && this.allowedPathKeys.has(repo.pathKey),
+    );
+    if (allowed.length === 0) {
+      // Keep the session addressable so query can report an empty authorized
+      // scope; every other repo-scoped entry point still fails closed.
+      return new McpRepositoryPolicy(this.registry, [], undefined);
+    }
+
+    const defaultRepo = this.defaultRepo && allowed.some((repo) => repo.pathKey === this.defaultRepo?.pathKey)
+      ? this.defaultRepo
+      : undefined;
+    return new McpRepositoryPolicy(this.registry, allowed, defaultRepo);
+  }
+
   private resolveRuntimeRepo(specifier: string): ResolvedRepository {
     const result = resolveSpecifier(specifier, this.registry);
     if (!result.repo || (this.restricted && !this.allowedPathKeys.has(result.repo.pathKey))) {
@@ -133,6 +270,9 @@ export class McpRepositoryPolicy {
 
   private repoForArgs(args: Record<string, unknown> | undefined): ResolvedRepository | undefined {
     const explicit = args?.repo;
+    if (explicit === undefined && this.restricted && this.allowed.length === 0) {
+      throw new Error(NO_SCOPE_REPOSITORIES_MESSAGE);
+    }
     if (explicit !== undefined) {
       if (typeof explicit !== 'string') throw unavailableRepositoryError();
       if (explicit.trim().startsWith('@')) {
@@ -223,15 +363,55 @@ export class McpRepositoryPolicy {
     params: Record<string, unknown> | undefined,
     ...context: [McpToolCallContext?]
   ): Promise<unknown> {
-    if (Array.isArray(params?.repo) && method !== 'query' && method !== 'search') {
+    // `""` and `[]` are adapter-materialized omissions for query, not explicit
+    // repository selections. Normalize them before any array or authorization
+    // handling; `null` and whitespace-only values stay invalid.
+    const normalizedParams =
+      method === 'query' && isEmptyQueryRepository(params?.repo)
+        ? omitRepository(params)
+        : params;
+    if (
+      this.restricted &&
+      method === 'query' &&
+      (normalizedParams?.repo === null ||
+        (typeof normalizedParams?.repo === 'string' && normalizedParams.repo.trim() === ''))
+    ) {
+      // Policy layer owns restricted-mode validation; keep the same message as
+      // the backend so null/blank rejections never surface as "unavailable".
+      throw new Error(INVALID_QUERY_REPOSITORY_MESSAGE);
+    }
+    if (Array.isArray(normalizedParams?.repo) && method !== 'query' && method !== 'search') {
       throw new Error('Repository arrays are supported only by query (and legacy search).');
     }
-    if (!this.configured) return backend.callTool(method, params, ...context);
-    if (method === 'list_repos') return backend.listReposPage(params, this.listingVisibility());
+    if (!this.configured) return backend.callTool(method, normalizedParams, ...context);
+    if (method === 'list_repos') {
+      if (normalizedParams?.isAll !== undefined && typeof normalizedParams.isAll !== 'boolean') {
+        throw new Error('list_repos: "isAll" must be a boolean.');
+      }
+      return backend.listReposPage(
+        normalizedParams,
+        normalizedParams?.isAll === true ? undefined : this.listingVisibility(),
+      );
+    }
     if (this.restricted && method.startsWith('group_')) {
       throw new Error('Group tools are unavailable when an MCP repository allowlist is set.');
     }
-    return backend.callTool(method, this.normalizeToolArgs(params), ...context);
+    if (
+      method === 'query' &&
+      this.restricted &&
+      normalizedParams?.repo === undefined
+    ) {
+      if (this.allowed.length === 0) return emptyAuthorizedQueryResult();
+      if (this.allowed.length > 1) {
+        // 个性化：省略 repo 时按授权范围聚合；内部聚合不受客户端 1–10 上限约束。
+        return backend.callTool(
+          method,
+          { ...(normalizedParams ?? {}), repo: this.allowed.map((repo) => repo.path) },
+          { ...(context[0] ?? {}), internalRepositoryFanout: true },
+        );
+      }
+    }
+    return backend.callTool(method, this.normalizeToolArgs(normalizedParams), ...context);
   }
 
   private async resolveRepo(
@@ -419,10 +599,6 @@ export async function createMcpRepositoryPolicy(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<McpRepositoryPolicy> {
   const raw = parseRepositoryPolicy(env);
-  if (!raw.allowed && !raw.defaultRepo) {
-    return McpRepositoryPolicy.unrestricted();
-  }
-
   const registry = (await backend.listRepos()).map((repo) => ({
     name: repo.name,
     path: repo.path,
