@@ -1,5 +1,6 @@
 import '../helpers/mock-analysis-host.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { JobManager, analyzeTimeoutConfig } from '../../src/server/analyze-job.js';
 
 const runFullAnalysisMock = vi.fn();
 
@@ -111,4 +112,75 @@ describe('analyzeCommand worker timeout validation', () => {
       expect(process.env.GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS).toBe(ORIGINAL_TIMEOUT);
     },
   );
+});
+
+describe('analyze job timeout diagnostics (T14)', () => {
+  const ORIGINAL_ANALYZE_TIMEOUT = process.env.GITNEXUS_ANALYZE_TIMEOUT_MS;
+
+  const restoreTimeoutEnv = (): void => {
+    if (ORIGINAL_ANALYZE_TIMEOUT === undefined) delete process.env.GITNEXUS_ANALYZE_TIMEOUT_MS;
+    else process.env.GITNEXUS_ANALYZE_TIMEOUT_MS = ORIGINAL_ANALYZE_TIMEOUT;
+  };
+
+  afterEach(() => {
+    restoreTimeoutEnv();
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ['unset', undefined, 1_800_000, 'default'],
+    ['empty', '', 1_800_000, 'default'],
+    ['invalid', 'abc', 1_800_000, 'invalid-env-fallback'],
+    ['negative', '-1', 1_800_000, 'invalid-env-fallback'],
+    ['disabled', '0', 0, 'env'],
+    ['explicit', '7200000', 7_200_000, 'env'],
+  ])('resolves %s to %d ms from %s', (_label, raw, ms, source) => {
+    if (raw === undefined) delete process.env.GITNEXUS_ANALYZE_TIMEOUT_MS;
+    else process.env.GITNEXUS_ANALYZE_TIMEOUT_MS = raw;
+
+    expect(analyzeTimeoutConfig()).toEqual({ ms, source });
+  });
+
+  it('keeps a job alive past 30 minutes when the limit is disabled', () => {
+    vi.useFakeTimers();
+    process.env.GITNEXUS_ANALYZE_TIMEOUT_MS = '0';
+    const manager = new JobManager();
+    try {
+      const job = manager.createJob({ repoPath: '/tmp/repo' });
+      vi.advanceTimersByTime(24 * 60 * 60_000);
+      expect(manager.getJob(job.id)?.status).toBe('queued');
+      expect(manager.hasPendingCancel(job.id)).toBe(false);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('names the env var, the active source, and the disable switch in the failure', () => {
+    vi.useFakeTimers();
+    process.env.GITNEXUS_ANALYZE_TIMEOUT_MS = '60000';
+    const manager = new JobManager();
+    try {
+      const job = manager.createJob({ repoPath: '/tmp/repo' });
+      vi.advanceTimersByTime(60_001);
+      const error = manager.getJob(job.id)?.error ?? '';
+      expect(error).toContain('GITNEXUS_ANALYZE_TIMEOUT_MS');
+      expect(error).toContain('set via GITNEXUS_ANALYZE_TIMEOUT_MS');
+      expect(error).toContain('0 to disable the limit');
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('labels an invalid value as falling back to the default', () => {
+    vi.useFakeTimers();
+    process.env.GITNEXUS_ANALYZE_TIMEOUT_MS = 'abc';
+    const manager = new JobManager();
+    try {
+      const job = manager.createJob({ repoPath: '/tmp/repo' });
+      vi.advanceTimersByTime(30 * 60_000 + 1);
+      expect(manager.getJob(job.id)?.error).toContain('is invalid, using the default');
+    } finally {
+      manager.dispose();
+    }
+  });
 });

@@ -85,7 +85,11 @@ export function getNextStepHint(
   const repoParam = repo ? `, repo: "${repo}"` : '';
   const repoPath = repo || '{name}';
 
-  if ((toolName === 'query' || toolName === 'search') && Array.isArray(repo)) {
+  const aggregateResult =
+    toolResult !== null &&
+    typeof toolResult === 'object' &&
+    Array.isArray((toolResult as Record<string, unknown>).per_repo);
+  if ((toolName === 'query' || toolName === 'search') && (Array.isArray(repo) || aggregateResult)) {
     const failed =
       toolResult !== null &&
       typeof toolResult === 'object' &&
@@ -144,6 +148,8 @@ export function getNextStepHint(
 
     case 'cypher':
       return `\n\n---\n**Next:** To explore a result symbol, use context({name: "<name>"${repoParam}}). For schema reference, READ gitnexus://repo/${repoPath}/schema.`;
+    case 'git_author_trace':
+      return `\n\n---\n**Next:** Use context() or impact() on the related symbol if you need dependency or blast-radius context.`;
 
     case 'read_file':
       return `\n\n---\n**Next:** To pin a symbol seen in the file, use context({name: "<symbol>"${repoParam}}). To find other occurrences, use grep({pattern: "<token>"${repoParam}}).`;
@@ -323,7 +329,9 @@ export function createMCPServer(
             // Read-only `rename` is preview-only, so it follows the read-tool rule.
             ((tool.name === 'rename' && !readOnly) || tool.name === MCP_REFRESH_TOOL
               ? mutatingRequiresRepo
-              : readOnlyRequiresRepo) && REPO_SCOPED_TOOLS.has(tool.name)
+              : readOnlyRequiresRepo) &&
+            tool.name !== 'query' &&
+            REPO_SCOPED_TOOLS.has(tool.name)
               ? {
                   ...tool.inputSchema,
                   required: [...new Set([...tool.inputSchema.required, 'repo'])],

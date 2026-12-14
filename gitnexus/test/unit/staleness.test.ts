@@ -11,6 +11,8 @@ import { execFileSync } from 'child_process';
 import {
   checkStaleness,
   checkStalenessAsync,
+  logicalHeadBranchAsync,
+  syncWithUpstream,
   type StalenessInfo,
 } from '../../src/core/git-staleness.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -36,6 +38,7 @@ describe('checkStaleness', () => {
     }
 
     const result = checkStaleness(process.cwd(), headCommit);
+    expect(result.status).toBe('current');
     expect(result.isStale).toBe(false);
     expect(result.commitsBehind).toBe(0);
     expect(result.hint).toBeUndefined();
@@ -56,19 +59,22 @@ describe('checkStaleness', () => {
     if (!previousCommit) return;
 
     const result = checkStaleness(process.cwd(), previousCommit);
+    expect(result.status).toBe('behind');
     expect(result.isStale).toBe(true);
     expect(result.commitsBehind).toBeGreaterThan(0);
     expect(result.hint).toContain('behind HEAD');
   });
 
-  it('fails open when git command fails (e.g., invalid path)', () => {
+  it('returns unknown when git command fails (e.g., invalid path)', () => {
     const result = checkStaleness('/nonexistent/path', 'abc123');
+    expect(result.status).toBe('unknown');
     expect(result.isStale).toBe(false);
     expect(result.commitsBehind).toBe(0);
   });
 
-  it('fails open with invalid commit hash', () => {
+  it('reports diverged (fail-open) for an invalid commit hash', () => {
     const result = checkStaleness(process.cwd(), 'not-a-real-commit-hash');
+    expect(result.status).toBe('diverged');
     expect(result.isStale).toBe(false);
     expect(result.commitsBehind).toBe(0);
   });
@@ -87,6 +93,7 @@ describe('checkStalenessAsync', () => {
     }
 
     const result = await checkStalenessAsync(process.cwd(), headCommit);
+    expect(result.status).toBe('current');
     expect(result.isStale).toBe(false);
     expect(result.commitsBehind).toBe(0);
     expect(result.hint).toBeUndefined();
@@ -106,19 +113,22 @@ describe('checkStalenessAsync', () => {
     if (!previousCommit) return;
 
     const result = await checkStalenessAsync(process.cwd(), previousCommit);
+    expect(result.status).toBe('behind');
     expect(result.isStale).toBe(true);
     expect(result.commitsBehind).toBeGreaterThan(0);
     expect(result.hint).toContain('behind HEAD');
   });
 
-  it('fails open when git command fails (e.g., invalid path)', async () => {
+  it('returns unknown when git command fails (e.g., invalid path)', async () => {
     const result = await checkStalenessAsync('/nonexistent/path', 'abc123');
+    expect(result.status).toBe('unknown');
     expect(result.isStale).toBe(false);
     expect(result.commitsBehind).toBe(0);
   });
 
-  it('fails open with invalid commit hash', async () => {
+  it('reports diverged (fail-open) for an invalid commit hash', async () => {
     const result = await checkStalenessAsync(process.cwd(), 'not-a-real-commit-hash');
+    expect(result.status).toBe('diverged');
     expect(result.isStale).toBe(false);
     expect(result.commitsBehind).toBe(0);
   });
@@ -181,9 +191,10 @@ const removeTree = (dir: string) =>
 
 const bothHelpers: Record<
   string,
-  (repoPath: string, lastCommit: string) => Promise<StalenessInfo>
+  (repoPath: string, lastCommit: string, indexBranch?: string) => Promise<StalenessInfo>
 > = {
-  checkStaleness: async (repoPath, lastCommit) => checkStaleness(repoPath, lastCommit),
+  checkStaleness: async (repoPath, lastCommit, indexBranch) =>
+    checkStaleness(repoPath, lastCommit, indexBranch),
   checkStalenessAsync,
 };
 
@@ -250,6 +261,19 @@ describe('staleness status (#3256)', () => {
           commitsBehind: 0,
         });
       });
+
+      it('reports a branch mismatch as diverged even at the same commit (T02)', async () => {
+        const result = await check(fixture.repo, fixture.c3, 'feature-x');
+        expect(result).toMatchObject({
+          status: 'diverged',
+          isStale: true,
+          commitsBehind: 0,
+          branchMismatch: true,
+          indexBranch: 'feature-x',
+          headBranch: 'main',
+        });
+        expect(result.hint).toContain('Index was built from branch "feature-x"');
+      });
     });
   }
 });
@@ -305,10 +329,13 @@ describe('branch-pinned serve clone once git prunes the indexed commit (#3256)',
     );
     git(clone, 'checkout', '-q', '-B', 'main', 'origin/main');
 
-    // Countable while the reflog still holds the indexed commit.
+    // Countable while the reflog still holds the indexed commit. The shallow
+    // clone has no link between the two commits, so both sides count.
     expect(await checkStalenessAsync(clone, indexed)).toMatchObject({
-      status: 'behind',
+      status: 'diverged',
+      isStale: true,
       commitsBehind: 1,
+      commitsIndexedOnly: 1,
     });
 
     expireAndPrune(clone);
@@ -387,4 +414,74 @@ describe('staleness when the checkout has regressed behind the indexed commit (#
       });
     });
   }
+});
+
+describe('syncWithUpstream', () => {
+  it('returns a structured fallback when upstream cannot be resolved', async () => {
+    const result = await syncWithUpstream('/nonexistent/path');
+    expect(result.checked).toBe(false);
+    expect(result.reset).toBe(false);
+    expect(result.reason).toBeTruthy();
+  });
+});
+
+describe('env worktree 隔离分支归一化', () => {
+  const git = (cwd: string, args: string[]): string =>
+    execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+
+  // 构造与 webhook env worktree 相同的拓扑：本地隔离分支 + 指向 origin/<源分支> 的 upstream。
+  const createIsolationWorktreeFixture = (): string => {
+    const repo = mkdtempSync(join(tmpdir(), 'gitnexus-staleness-worktree-'));
+    git(repo, ['init', '-q']);
+    git(repo, ['config', 'user.email', 'staleness@test.local']);
+    git(repo, ['config', 'user.name', 'staleness']);
+    writeFileSync(join(repo, 'a.txt'), 'a');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-q', '-m', 'init']);
+    // 必须有 remote fetch refspec，git 才把 refs/remotes/origin/dev 当作跟踪分支。
+    git(repo, ['config', 'remote.origin.url', 'https://example.invalid/repo.git']);
+    git(repo, ['config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*']);
+    git(repo, ['update-ref', 'refs/remotes/origin/dev', git(repo, ['rev-parse', 'HEAD'])]);
+    git(repo, ['checkout', '-q', '-b', 'dev-isolation']);
+    git(repo, ['config', 'branch.dev-isolation.remote', 'origin']);
+    git(repo, ['config', 'branch.dev-isolation.merge', 'refs/heads/dev']);
+    return repo;
+  };
+
+  it('upstream 匹配时把隔离分支归一为索引分支', async () => {
+    const repo = createIsolationWorktreeFixture();
+    try {
+      expect(await logicalHeadBranchAsync(repo, 'dev', 'dev-isolation')).toBe('dev');
+      // 索引分支与 upstream 不匹配时保持 HEAD 名，不做猜测。
+      expect(await logicalHeadBranchAsync(repo, 'release', 'dev-isolation')).toBe('dev-isolation');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('checkStaleness 不把 upstream 匹配的隔离分支判为分支不一致', async () => {
+    const repo = createIsolationWorktreeFixture();
+    try {
+      const head = git(repo, ['rev-parse', 'HEAD']);
+      const result = await checkStalenessAsync(repo, head, 'dev');
+      expect(result.status).toBe('current');
+      expect(result.branchMismatch).not.toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('没有 upstream 时保持原有分支不一致判定', async () => {
+    const repo = createIsolationWorktreeFixture();
+    try {
+      git(repo, ['config', '--unset', 'branch.dev-isolation.remote']);
+      git(repo, ['config', '--unset', 'branch.dev-isolation.merge']);
+      const head = git(repo, ['rev-parse', 'HEAD']);
+      const result = await checkStalenessAsync(repo, head, 'dev');
+      expect(result.status).toBe('diverged');
+      expect(result.branchMismatch).toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

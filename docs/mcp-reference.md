@@ -140,6 +140,16 @@ A local server started with `GITNEXUS_MCP_ENABLE_REFRESH=1` also lists `refresh_
 
 The tool takes `repo` and `dry_run` only. Like an applied `rename`, it needs an explicit `repo` unless one repository is indexed or an MCP default is configured.
 
+## MCP staleness payload
+
+Hot read tools (`query`, `context`, `impact`, `cypher`) and `list_repos` report the index that actually answered: the on-disk index metadata (`gitnexus.json`/`meta.json`) wins over the registry, and the registry is used when no metadata is readable. `status` stays `current`, `behind`, `diverged`, or `unknown`; `measuredAgainst` is always `HEAD`.
+
+- `behind` means HEAD has commits the index lacks and the index has none HEAD lacks. `commitsBehind` is that count.
+- `diverged` covers four cases: the index branch differs from the checked-out branch (`branchMismatch`, with `indexBranch` and `headBranch`), both sides have commits (`commitsBehind` plus `commitsIndexedOnly`), the index is ahead of HEAD (rollback), or `rev-list` could not count the gap. `commitsIndexedOnly` appears only when it is greater than zero.
+- `metadataConflict` appears when the registry and the index metadata disagree on `lastCommit`, `indexedAt`, or a branch both record. It carries the registry-side `registryLastCommit`, `registryBranch`, and `registryIndexedAt`; new fields are omitted when there is nothing to report, so existing payloads keep their shape.
+
+Analyze jobs are bounded by `GITNEXUS_ANALYZE_TIMEOUT_MS` (milliseconds; unset, empty, or invalid falls back to 30 minutes, `0` disables the limit). A timeout message names the variable, its current source, and how to change it. A legacy external index whose metadata lacks `storagePath` is bound automatically before analyze only when the registry's explicit `storagePath`, the metadata directory, and the code index all agree; other `unowned` or `foreign` storage keeps the existing refusal.
+
 ## MCP repository policy
 
 Set `GITNEXUS_MCP_ALLOWED_REPOS` to a comma-separated list of canonical registry names or absolute indexed paths. Entries are trimmed, resolved against the registry, and deduplicated at startup. When exactly one repository is allowed it becomes the implicit default; when several are allowed, callers must select one unless `GITNEXUS_MCP_DEFAULT_REPO` is also set.
@@ -242,6 +252,13 @@ query({
 });
 ```
 
+Omitting `repo`, passing an empty string, or passing an empty array searches
+every repository in the current MCP authorization scope and aggregates the
+results the same way; `null` and whitespace-only values are rejected. When the
+scope authorizes no repositories, the response is an empty aggregate with
+`warnings: [{ code: "no_authorized_repos" }]`. Only `query` supports this
+cross-repository behavior; other tools still require one repository.
+
 Array mode returns `repos`, `processes`, `process_symbols`, `definitions`,
 `per_repo`, and `partial`, even for a one-element list. Each result row carries
 `_repo`, the canonical checkout path. Symbol and process IDs remain local to their
@@ -261,6 +278,9 @@ repository: join attachments using both `_repo` and `process_id`. A process's
   Successful peers remain available; if every member fails, the response has a
   top-level error. Corrupt symbol identity fails the entire aggregate with recovery
   guidance.
+- Aggregated responses expose `warnings` for failed members (`code`, `repo`,
+  `name`, `message`) and set `truncated: true` when the shared content budget cut
+  source previews.
 - `response_sections` filters the combined data sections while retaining repository
   metadata. `maxTokens` applies once to the complete formatted response and trims
   lists as for single-repository queries (see `trimmedForBudget`).
@@ -272,9 +292,11 @@ resolve for every member before any search starts. Explicit lists override MCP
 defaults and work in MCP read-only mode, subject to the server's repository allowlist.
 
 Arrays cannot contain `@group` selectors and are supported only by `query` and its
-legacy `search` alias. Other tools still take one repository. Scalar and omitted
-selectors keep their existing behavior; no repository-group configuration is needed
-for an explicit list.
+legacy `search` alias. Other tools still take one repository. An omitted selector,
+`""`, or `[]` searches every repository in the current authorization scope (one
+authorized repository keeps the single-repository envelope); an explicit scalar
+keeps its existing single-repository behavior. No repository-group configuration is
+needed for an explicit list.
 
 ### Context (360-degree Symbol View)
 

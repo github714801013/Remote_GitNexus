@@ -52,6 +52,7 @@ import {
   type RepoMeta,
 } from './repo-meta.js';
 import { resolveGraphPath } from './shared-store.js';
+import { findRegistryStorageConflicts } from './registry-storage-conflict.js';
 import {
   defaultStoragePath,
   ensureStoragePathWritable,
@@ -755,18 +756,21 @@ const parseRegistryContents = async (raw: string, strict: boolean): Promise<Regi
     // `storagePath` was not present in pre-external-storage registry files.
     // Normalize only that legacy absence at the read boundary; malformed values
     // remain visible to the strict destructive-operation safety checks below.
-    const entries = data.map((entry) =>
-      entry &&
-      typeof entry === 'object' &&
-      !Array.isArray(entry) &&
-      typeof (entry as Record<string, unknown>).path === 'string' &&
-      (entry as Record<string, unknown>).storagePath === undefined
-        ? {
-            ...(entry as Record<string, unknown>),
-            storagePath: defaultStoragePath((entry as Record<string, unknown>).path as string),
-          }
-        : entry,
-    ) as RegistryEntry[];
+    const backfilledPaths = new Set<string>();
+    const entries = data.map((entry) => {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        !Array.isArray(entry) &&
+        typeof (entry as Record<string, unknown>).path === 'string' &&
+        (entry as Record<string, unknown>).storagePath === undefined
+      ) {
+        const legacyPath = (entry as Record<string, unknown>).path as string;
+        backfilledPaths.add(legacyPath);
+        return { ...(entry as Record<string, unknown>), storagePath: defaultStoragePath(legacyPath) };
+      }
+      return entry;
+    }) as RegistryEntry[];
     if (strict) {
       // Reject the WHOLE registry, never filter the bad rows out. Dropping them
       // would report the repos they name as unregistered, which is precisely
@@ -778,7 +782,19 @@ const parseRegistryContents = async (raw: string, strict: boolean): Promise<Regi
         );
       }
     }
-    return sanitizeEntries(entries);
+    const sanitized = sanitizeEntries(entries);
+    if (backfilledPaths.size > 0) {
+      // 旧行回填的只是默认路径；与 meta 记录的真实落点对账，只告警不改写。
+      const legacyRows = sanitized.filter((entry) => backfilledPaths.has(entry.path));
+      const conflicts = await findRegistryStorageConflicts(legacyRows, loadMeta);
+      for (const conflict of conflicts) {
+        logger.warn(
+          { ...conflict },
+          'registry storagePath defaulted for a legacy row but the index metadata records a different storage path',
+        );
+      }
+    }
+    return sanitized;
   } catch (err) {
     if (strict) throw err;
     return [];

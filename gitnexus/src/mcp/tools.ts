@@ -143,6 +143,8 @@ Discovery skips Git freshness checks and reports staleness.status as "unknown".
 
 Pagination keeps large registries within client response limits. The default page size is ${LIST_REPOS_DEFAULT_LIMIT}. Limits above ${LIST_REPOS_MAX_LIMIT} are rejected. While pagination.hasMore is true, call list_repos again with offset set to pagination.nextOffset. Order is stable while the registry is unchanged.
 
+Set \"isAll\" to true to inspect index status for every indexed repository. This does not grant access to code tools or repository resources outside the current session scope.
+
 WHEN TO USE: First step when multiple repos are indexed, or to discover available repos.
 AFTER THIS: READ gitnexus://repo/{name}/context to check the selected index against its checkout.
 
@@ -168,6 +170,12 @@ specify the "repo" parameter explicitly.`,
           default: 0,
           minimum: 0,
         },
+        isAll: {
+          type: 'boolean',
+          description:
+            'When true, inspect index status for all repositories without widening other MCP permissions.',
+          default: false,
+        },
       },
       required: [],
     },
@@ -189,7 +197,11 @@ Returns results grouped by process (execution flow):
 
 Hybrid ranking: BM25 keyword + semantic vector search, ranked by Reciprocal Rank Fusion.
 
-ARRAY MODE: repo accepts 1-${QUERY_MAX_REPOSITORIES} names/paths without @ entries; checkout aliases deduplicate. Even one member returns { repos, processes, process_symbols, definitions, per_repo, partial }. Rows carry canonical-path _repo: join (_repo, process_id) and pass repo: "<row._repo>" to context. Chains inherit _repo. Local ranks merge under a global process limit and 20-definition cap. Errors, warnings, timing, content availability and staleness stay in per_repo; partial flags failed/degraded members. Arrays obey allowlists and work in read-only mode.
+ARRAY MODE: repo accepts 1-${QUERY_MAX_REPOSITORIES} names/paths without @ entries; checkout aliases deduplicate. Even one member returns { repos, processes, process_symbols, definitions, per_repo, partial }. Rows carry canonical-path _repo: join (_repo, process_id) and pass repo: "<row._repo>" to context. Chains inherit _repo. Local ranks merge under a global process limit and 20-definition cap. Errors, warnings, timing, content availability and staleness stay in per_repo; partial flags failed/degraded members. Aggregated results also expose warnings (per failed repository) and truncated:true when the shared content budget cut previews. Arrays obey allowlists and work in read-only mode.
+
+REPOSITORY SCOPE: repo is optional. When omitted, an empty string, or an empty array, query searches and aggregates all repositories in the current MCP authorization scope; it never widens the allowlist. null and whitespace-only values are rejected. Only query supports this cross-repository aggregation. Tools such as context, impact, and read_file remain single-repository operations.
+
+When zoekt is provided, Zoekt exact/regex/file-filter matches are fused into the same ranking.
 
 GROUP MODE: set "repo" to "@<groupName>" to search all member repos in that group (merged via RRF), or "@<groupName>/<groupRepoPath>" to run against a single member (same path keys as in group.yaml). If you use "@<groupName>" only, the member repo defaults to the lexicographically first key in group.yaml "repos". Prefer resources for contracts/status (see migration from legacy group_* tools).
 
@@ -207,6 +219,10 @@ ${HOT_READ_STALENESS_NOTE}`,
         search_query: {
           type: 'string',
           description: 'Natural language or keyword search query.',
+        },
+        zoekt: {
+          type: 'string',
+          description: 'Optional Zoekt query DSL for exact keywords, regular expressions, or file filters. When omitted, search_query is used for semantic/BM25 search.',
         },
         task_context: {
           type: 'string',
@@ -260,9 +276,8 @@ ${HOT_READ_STALENESS_NOTE}`,
         repo: {
           type: ['string', 'array'],
           items: { type: 'string', minLength: 1 },
-          minItems: 1,
           maxItems: QUERY_MAX_REPOSITORIES,
-          description: `Indexed repository name or path, or a list of 1-${QUERY_MAX_REPOSITORIES} names/paths. Array entries must not use @group routing. Scalar group mode remains "@<groupName>" / "@<groupName>/<memberPath>" (member path keys from group.yaml). ${CWD_AWARE_REPO_OMISSION}`,
+          description: `Indexed repository name or path, or a list of up to ${QUERY_MAX_REPOSITORIES} names/paths (an empty list is treated as omitted). Array entries must not use @group routing. Scalar group mode remains "@<groupName>" / "@<groupName>/<memberPath>" (member path keys from group.yaml). ${CWD_AWARE_REPO_OMISSION} Omit to search all repositories in the current MCP authorization scope; this does not bypass the allowlist.`,
         },
         service: {
           type: 'string',
@@ -1143,6 +1158,56 @@ Optional caseSensitive and literal match HTTP /api/grep (default: case-insensiti
       required: ['pattern'],
     },
   },
+  {
+    name: 'git_author_trace',
+    description: `Show git authorship for a concrete file line range.
+
+WHEN TO USE: After code location is known, identify who last changed the lines and which commits touched the range.`,
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string', description: 'Source file path.' },
+        startLine: { type: 'integer', description: '1-based start line.', minimum: 1 },
+        endLine: { type: 'integer', description: '1-based end line.', minimum: 1 },
+        repo: { type: 'string', description: CWD_AWARE_REPO_OMISSION },
+      },
+      required: ['filePath', 'startLine'],
+    },
+  },
+  {
+    name: 'repo_changes',
+    description: `List the files changed between a caller-recorded baseline commit and a branch's indexed version.
+
+WHEN TO USE: Before reusing a cached understanding of a module, to learn whether the files it was built from have changed since — and what kind of change each one saw.
+
+The answer is computed from the local Git history, so a file that was modified and later reverted still counts as changed. Pass the \`current_commit\` recorded earlier as \`since\`, and the files the cached understanding depends on as \`paths\`. The end point is the branch's INDEXED version, not its live tip: read \`index_freshness\` to judge how old the answer is.
+
+Returns: \`state\` (ok/unknown), \`current_commit\`, \`index_freshness\`, \`files\` (path + change_type), \`truncated\`. \`state=ok\` with an empty \`files\` array means nothing changed; \`state=unknown\` carries a \`reason\` and OMITS \`files\` — never read that as "no changes".`,
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'Repository name or path.' },
+        branch: {
+          type: 'string',
+          description: 'Branch whose indexed version is the end point of the query.',
+        },
+        since: {
+          type: 'string',
+          description:
+            'Baseline commit hash (full, or a short hash Git resolves unambiguously). ISO times, tags and branch names are not accepted.',
+        },
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional file or directory prefixes of interest, matched on path-segment boundaries. Omit for the whole repository.',
+        },
+      },
+      required: ['repo', 'branch', 'since'],
+    },
+  },
 ];
 
 /**
@@ -1214,6 +1279,7 @@ export const REPO_SCOPED_TOOLS = new Set([
   'api_impact',
   'trace',
   'refresh_index',
+  'git_author_trace',
 ]);
 
 for (const tool of [...GITNEXUS_TOOLS, REFRESH_INDEX_TOOL]) {
