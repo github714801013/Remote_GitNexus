@@ -3,6 +3,7 @@ import fs from 'fs';
 import fsp, { type FileHandle } from 'fs/promises';
 import path from 'path';
 import { contentRetentionFromMeta } from '../core/content-retention.js';
+import { isNeo4jBackendEnabled } from '../core/neo4j/config.js';
 import { stripWindowsLongPathPrefix } from '../lib/utils.js';
 import { getGlobalDir } from './global-dir.js';
 import type { ContentRetention, RepoMeta } from './repo-meta.js';
@@ -180,6 +181,14 @@ export const isUnusableIndexInspection = (
 const samePath = (left: string, right: string): boolean =>
   process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
 
+/** 外部存储未绑定到当前仓库目录时的 inspection 原因（安全绑定只接受这一种）。 */
+export const EXTERNAL_STORAGE_UNBOUND_REASON =
+  'External storage metadata does not bind the index to this storage directory.';
+
+/** 规范化后比较两个存储路径，Windows 大小写/长路径差异不敏感。 */
+export const sameStoragePath = (left: string, right: string): boolean =>
+  samePath(comparablePath(left), comparablePath(right));
+
 const isRepositoryLocalStoragePath = (repoPath: string, storagePath: string): boolean =>
   samePath(comparablePath(defaultStoragePath(repoPath)), comparablePath(storagePath));
 
@@ -291,7 +300,11 @@ const configuredStorageRoot = (repoPath: string): string | undefined => {
   return value === undefined ? undefined : storagePathFromRoot(value, repoPath);
 };
 
-const registeredStoragePath = (repoPath: string): string | undefined => {
+/**
+ * registry 中该仓库显式记录的 storagePath；旧行缺字段或未注册时返回 undefined。
+ * 安全绑定用它区分“显式落点”和仓库本地默认路径。
+ */
+export const registeredStoragePath = (repoPath: string): string | undefined => {
   let entries: unknown[];
   try {
     const data = JSON.parse(fs.readFileSync(registryPath(), 'utf-8'));
@@ -700,15 +713,20 @@ export const inspectStoragePath = async (
     reason = 'Storage metadata identifies a different repository or storage directory.';
   } else if (!repositoryLocal && metadata.storagePath === undefined) {
     state = 'unowned';
-    reason = 'External storage metadata does not bind the index to this storage directory.';
+    reason = EXTERNAL_STORAGE_UNBOUND_REASON;
   } else {
     state = 'owned';
   }
 
+  // Neo4j 后端下代码索引存放在图数据库，存储目录不承载 LadybugDB 文件；
+  // 归属已确认（owned）的条目应视为具备可用代码索引，否则 Neo4j 部署的
+  // 注册表条目会被 listRegisteredRepos 等校验全部丢弃。
+  const usableCodeIndexDB = hasCodeIndexDB || (state === 'owned' && isNeo4jBackendEnabled());
+
   return {
     ...context,
     state,
-    hasCodeIndexDB,
+    hasCodeIndexDB: usableCodeIndexDB,
     reason: reason ?? transientDBReason,
     ...(discovery && state === 'owned' && codeIndex.graphPath
       ? {

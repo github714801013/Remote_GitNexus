@@ -399,6 +399,53 @@ describe('createLaunchAnalysisWorker — collapsed index is never published', ()
     });
   });
 
+  it('binds legacy external storage before the ownership preflight', async () => {
+    const order: string[] = [];
+    const bindLegacyStorage = vi.fn(async () => {
+      order.push('bindLegacyStorage');
+    });
+    H.requireStoragePath.mockImplementationOnce(async () => {
+      order.push('requireStoragePath');
+      return H.STORAGE_PATH;
+    });
+    const launch = createLaunchAnalysisWorker({
+      jobManager,
+      backend: { init: backendInit },
+      acquireRepoLock: () => null,
+      releaseRepoLock: () => {},
+      closeDbHandle,
+      bindLegacyStorage,
+    });
+    const job = jobManager.createJob({ repoPath: REPO_PATH });
+
+    await launch(job, REPO_PATH, {});
+
+    // 未绑定前旧格式外部存储会被 requireStoragePath 判为 unowned 并拒绝启动。
+    expect(order).toEqual(['bindLegacyStorage', 'requireStoragePath']);
+    expect(bindLegacyStorage).toHaveBeenCalledWith(REPO_PATH);
+    expect(forkMock).toHaveBeenCalled();
+  });
+
+  it('fails the launch when legacy storage binding throws', async () => {
+    const bindLegacyStorage = vi.fn(async () => {
+      throw new Error('saveMeta failed');
+    });
+    const launch = createLaunchAnalysisWorker({
+      jobManager,
+      backend: { init: backendInit },
+      acquireRepoLock: () => null,
+      releaseRepoLock: () => {},
+      closeDbHandle,
+      bindLegacyStorage,
+    });
+    const job = jobManager.createJob({ repoPath: REPO_PATH });
+
+    // 调用方（api.ts 路由）把这个拒绝转成 job failed；这里只钉住不吞异常。
+    await expect(launch(job, REPO_PATH, {})).rejects.toThrow('saveMeta failed');
+    expect(H.requireStoragePath).not.toHaveBeenCalled();
+    expect(forkMock).not.toHaveBeenCalled();
+  });
+
   it('uses the force storage set only when launch options request force', async () => {
     const launch = createLaunchAnalysisWorker({
       jobManager,
