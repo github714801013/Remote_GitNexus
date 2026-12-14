@@ -215,7 +215,7 @@ import type { UndecidedSatisfactionSummary } from '../../core/ingestion/scope-re
 import { scopeExtractionFailureTotal } from '../../core/ingestion/scope-resolution/scope-extraction-failures.js';
 import { lookupCount } from '../../core/ingestion/scope-resolution/summary-maps.js';
 import { VALUE_REF_EDGE_REASON } from '../../core/ingestion/scope-resolution/value-ref-edges.js';
-import { DART_PACKAGE_IDENTITY_REASON } from '../../core/ingestion/languages/dart/query-provider.js';
+import { providerNonInitializingImportReasons } from '../../core/ingestion/languages/query-providers.js';
 import {
   DEFERRED_IMPORT_REASON_SUFFIX,
   TYPE_ONLY_IMPORT_REASON_SUFFIX,
@@ -3549,6 +3549,11 @@ export class LocalBackend {
 
   private extractPathLikeHints(...texts: Array<string | undefined>): string[] {
     const hints = new Set<string>();
+    // 与语言无关的扩展名判断：避免在共享工具层出现具体语言后缀正则。
+    const hasFileExtension = (value: string): boolean => {
+      const dot = value.lastIndexOf('.');
+      return dot >= 0 && /^[A-Za-z0-9]{2,8}$/.test(value.slice(dot + 1));
+    };
     const addHint = (raw: string) => {
       const hint = raw
         .trim()
@@ -3557,11 +3562,11 @@ export class LocalBackend {
         .replace(/\\/g, '/')
         .replace(/^\/+/, '');
       if (!hint) return;
-      const looksLikePath = hint.includes('/') || /\.[A-Za-z0-9]{2,8}$/.test(hint);
+      const looksLikePath = hint.includes('/') || hasFileExtension(hint);
       if (!looksLikePath) return;
       hints.add(hint);
       const basename = hint.split('/').pop();
-      if (basename && basename !== hint && /\.[A-Za-z0-9]{2,8}$/.test(basename)) {
+      if (basename && basename !== hint && hasFileExtension(basename)) {
         hints.add(basename);
       }
     };
@@ -4470,9 +4475,8 @@ export class LocalBackend {
       // The Dart exclusion has to sit in this filter, before LIMIT, or the
       // identity edges consume the 100000-row admission cap on a cycle-free graph.
       const importReasonFilter = `(r.reason IS NULL OR (
-           r.reason <> 'swift-scope: implicit module visibility'
+           NOT (r.reason IN $nonInitializingReasons)
            AND r.reason <> 'markdown-link'
-           AND r.reason <> '${DART_PACKAGE_IDENTITY_REASON}'
            AND NOT r.reason ENDS WITH '${DEFERRED_IMPORT_REASON_SUFFIX}'
            AND NOT r.reason ENDS WITH '${TYPE_ONLY_IMPORT_REASON_SUFFIX}'
          ))`;
@@ -4487,7 +4491,7 @@ export class LocalBackend {
            AND ${importReasonFilter}
          RETURN source.filePath AS source, target.filePath AS target
          LIMIT ${rowLimit}`,
-        {},
+        { nonInitializingReasons: [...providerNonInitializingImportReasons] },
       );
     } else {
       const { readInitializationImports } = await import('../../core/lbug/initialization-imports.js');

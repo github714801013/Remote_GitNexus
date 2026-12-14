@@ -289,6 +289,16 @@ export const ensureLocalWorktree = async (
       ? ['worktree', 'add', params.worktreePath, params.branch]
       : ['worktree', 'add', '-b', params.branch, params.worktreePath, params.baseRef ?? 'main'];
     await runGit(args, params.mainRepoPath);
+    // 显式记录 upstream：staleness/巡检靠 branch.<name>.merge 识别隔离分支的
+    // 真实源分支，不能依赖 branch.autoSetupMerge 的用户配置。
+    const upstream = /^origin\/(.+)$/.exec(params.baseRef ?? '');
+    if (!hasBranch && upstream) {
+      await runGit(['config', `branch.${params.branch}.remote`, 'origin'], params.mainRepoPath);
+      await runGit(
+        ['config', `branch.${params.branch}.merge`, `refs/heads/${upstream[1]}`],
+        params.mainRepoPath,
+      );
+    }
   }
 
   const currentBranch = await runGit(['branch', '--show-current'], params.worktreePath);

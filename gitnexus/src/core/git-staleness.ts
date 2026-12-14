@@ -200,6 +200,65 @@ const readHeadBranchAsync = async (repoPath: string): Promise<string | undefined
 };
 
 /**
+ * env worktree 的 HEAD 是隔离本地分支（dev-<project>），其 upstream
+ * （branch.<head>.merge）才是索引内容所属分支。索引分支与 HEAD 名不同时，
+ * 用 upstream 分支名判断是否实际为同一分支；读不到 upstream 时保持 HEAD 名。
+ */
+export const logicalHeadBranch = (
+  repoPath: string,
+  indexBranch: string | undefined,
+  headBranch: string | undefined,
+): string | undefined => {
+  if (!indexBranch || !headBranch || indexBranch === headBranch) return headBranch;
+  try {
+    const upstreamRef = execFileSync(
+      'git',
+      ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'],
+      {
+        cwd: repoPath,
+        encoding: 'utf-8',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        timeout: STALENESS_TIMEOUT_MS,
+      },
+    ).trim();
+    const separator = upstreamRef.indexOf('/');
+    if (separator > 0 && upstreamRef.slice(separator + 1) === indexBranch) return indexBranch;
+  } catch {
+    // 无 upstream（本地分支未配置远端跟踪；detached HEAD 已在 fast-path 返回 undefined）：
+    // 保留 HEAD 名，由调用方按原语义判定。
+  }
+  return headBranch;
+};
+
+/** 异步版本，供批量巡检避免阻塞事件循环。 */
+export const logicalHeadBranchAsync = async (
+  repoPath: string,
+  indexBranch: string | undefined,
+  headBranch: string | undefined,
+): Promise<string | undefined> => {
+  if (!indexBranch || !headBranch || indexBranch === headBranch) return headBranch;
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'],
+      {
+        cwd: repoPath,
+        encoding: 'utf-8',
+        windowsHide: true,
+        timeout: STALENESS_TIMEOUT_MS,
+      },
+    );
+    const upstreamRef = stdout.trim();
+    const separator = upstreamRef.indexOf('/');
+    if (separator > 0 && upstreamRef.slice(separator + 1) === indexBranch) return indexBranch;
+  } catch {
+    // 同 sync 版本。
+  }
+  return headBranch;
+};
+
+/**
  * Check how many commits the index is behind HEAD (synchronous; uses git CLI).
  * 传入 indexBranch 时会额外读取 checkout 分支，用于识别分支不一致。
  */
@@ -211,7 +270,9 @@ export function checkStaleness(
   // No recorded commit is not "at HEAD": there is nothing to measure against.
   if (!lastCommit) return unknown();
   // 仅在调用方给出索引分支时才多读一次 HEAD 分支，未传分支的既有调用保持不变。
-  const headBranch = indexBranch ? readHeadBranchSync(repoPath) : undefined;
+  const headBranch = indexBranch
+    ? logicalHeadBranch(repoPath, indexBranch, readHeadBranchSync(repoPath))
+    : undefined;
   try {
     const result = execFileSync(
       'git',
@@ -238,7 +299,11 @@ export async function checkStalenessAsync(
 ): Promise<StalenessInfo> {
   if (!lastCommit) return unknown();
   // 仅在调用方给出索引分支时才多读一次 HEAD 分支，未传分支的既有调用保持不变。
-  const branchProbe = indexBranch ? readHeadBranchAsync(repoPath) : Promise.resolve(undefined);
+  const branchProbe = indexBranch
+    ? readHeadBranchAsync(repoPath).then((headBranch) =>
+        logicalHeadBranchAsync(repoPath, indexBranch, headBranch),
+      )
+    : Promise.resolve(undefined);
   try {
     // Note: promisified execFile captures stdout/stderr by default (no stdio option needed,
     // unlike the sync variant which requires explicit stdio: ['pipe','pipe','pipe']).

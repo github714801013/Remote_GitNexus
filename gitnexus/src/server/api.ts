@@ -130,6 +130,7 @@ export {
 import {
   checkStaleness,
   checkStalenessAsync,
+  logicalHeadBranchAsync,
   syncWithUpstream,
   type StalenessInfo,
 } from '../core/git-staleness.js';
@@ -1945,13 +1946,13 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             'index project reset to remote upstream; scheduling reanalysis',
           );
         }
-        const staleness = remoteSync.reset
-          ? { isStale: true, commitsBehind: 1 }
-          : await checkStalenessAsync(
-              entry.path,
-              meta?.lastCommit ?? entry.lastCommit,
-              indexBranch,
-            );
+        // reset 只代表工作树已追平远端，索引仍可能落后；用真实落后数参与
+        // 候选排序，避免 reset 仓库被占位值 1 压到末尾而长期得不到重分析。
+        const staleness = await checkStalenessAsync(
+          entry.path,
+          meta?.lastCommit ?? entry.lastCommit,
+          indexBranch,
+        );
 
         if (shouldRunStartupLbugHealthCheck()) {
           try {
@@ -1989,7 +1990,14 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
 
         if (shouldScheduleStartupIncrementalAnalyze(staleness)) {
           const currentBranch = await getCurrentBranchAsync(entry.path);
-          if (isKnownBranchMismatch(currentBranch, indexBranch)) {
+          // env worktree 的 checkout 是本地隔离分支（dev-<project>），其 upstream
+          // 才是索引分支；归一化后再判定，避免巡检把正常 worktree 误判为分支不匹配。
+          const logicalBranch = await logicalHeadBranchAsync(
+            entry.path,
+            indexBranch ?? undefined,
+            currentBranch ?? undefined,
+          );
+          if (isKnownBranchMismatch(logicalBranch ?? null, indexBranch)) {
             const cloneUrl = mainCloneUrlByPath.get(path.resolve(entry.path));
             const restored =
               cloneUrl && indexBranch

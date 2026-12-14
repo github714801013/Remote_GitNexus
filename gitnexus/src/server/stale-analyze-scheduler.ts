@@ -16,8 +16,10 @@ export interface StaleAnalyzeCandidate {
 }
 
 /**
- * 只有主仓的索引分支跟随 webhook 源分支。
- * env worktree 的索引分支是它自己的分支，用源分支覆盖会让巡检恒判分支不匹配。
+ * 主仓的索引分支跟随 webhook 源分支。env worktree 不需要覆盖：其 registry/meta
+ * 已记录源分支（run-analyze 的 registryBranch；迁移前的旧索引在下次重分析前仍
+ * 显示隔离分支名），本地隔离分支由巡检按 upstream 归一化（git-staleness 的
+ * logicalHeadBranchAsync）后比较。
  */
 export const buildWebhookBranchByPath = (
   targets: readonly WebhookBranchSource[],

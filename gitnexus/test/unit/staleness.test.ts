@@ -11,6 +11,7 @@ import { execFileSync } from 'child_process';
 import {
   checkStaleness,
   checkStalenessAsync,
+  logicalHeadBranchAsync,
   syncWithUpstream,
   type StalenessInfo,
 } from '../../src/core/git-staleness.js';
@@ -421,5 +422,66 @@ describe('syncWithUpstream', () => {
     expect(result.checked).toBe(false);
     expect(result.reset).toBe(false);
     expect(result.reason).toBeTruthy();
+  });
+});
+
+describe('env worktree 隔离分支归一化', () => {
+  const git = (cwd: string, args: string[]): string =>
+    execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+
+  // 构造与 webhook env worktree 相同的拓扑：本地隔离分支 + 指向 origin/<源分支> 的 upstream。
+  const createIsolationWorktreeFixture = (): string => {
+    const repo = mkdtempSync(join(tmpdir(), 'gitnexus-staleness-worktree-'));
+    git(repo, ['init', '-q']);
+    git(repo, ['config', 'user.email', 'staleness@test.local']);
+    git(repo, ['config', 'user.name', 'staleness']);
+    writeFileSync(join(repo, 'a.txt'), 'a');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-q', '-m', 'init']);
+    // 必须有 remote fetch refspec，git 才把 refs/remotes/origin/dev 当作跟踪分支。
+    git(repo, ['config', 'remote.origin.url', 'https://example.invalid/repo.git']);
+    git(repo, ['config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*']);
+    git(repo, ['update-ref', 'refs/remotes/origin/dev', git(repo, ['rev-parse', 'HEAD'])]);
+    git(repo, ['checkout', '-q', '-b', 'dev-isolation']);
+    git(repo, ['config', 'branch.dev-isolation.remote', 'origin']);
+    git(repo, ['config', 'branch.dev-isolation.merge', 'refs/heads/dev']);
+    return repo;
+  };
+
+  it('upstream 匹配时把隔离分支归一为索引分支', async () => {
+    const repo = createIsolationWorktreeFixture();
+    try {
+      expect(await logicalHeadBranchAsync(repo, 'dev', 'dev-isolation')).toBe('dev');
+      // 索引分支与 upstream 不匹配时保持 HEAD 名，不做猜测。
+      expect(await logicalHeadBranchAsync(repo, 'release', 'dev-isolation')).toBe('dev-isolation');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('checkStaleness 不把 upstream 匹配的隔离分支判为分支不一致', async () => {
+    const repo = createIsolationWorktreeFixture();
+    try {
+      const head = git(repo, ['rev-parse', 'HEAD']);
+      const result = await checkStalenessAsync(repo, head, 'dev');
+      expect(result.status).toBe('current');
+      expect(result.branchMismatch).not.toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('没有 upstream 时保持原有分支不一致判定', async () => {
+    const repo = createIsolationWorktreeFixture();
+    try {
+      git(repo, ['config', '--unset', 'branch.dev-isolation.remote']);
+      git(repo, ['config', '--unset', 'branch.dev-isolation.merge']);
+      const head = git(repo, ['rev-parse', 'HEAD']);
+      const result = await checkStalenessAsync(repo, head, 'dev');
+      expect(result.status).toBe('diverged');
+      expect(result.branchMismatch).toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });

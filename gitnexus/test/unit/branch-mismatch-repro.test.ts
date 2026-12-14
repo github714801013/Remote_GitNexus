@@ -15,6 +15,12 @@ import { ensureLocalWorktree, prepareWebhookWorktree } from '../../src/server/we
 import { createWebhookBeforeAnalyze } from '../../src/server/webhook-repo-reconciler.js';
 import { isKnownBranchMismatch } from '../../src/server/stale-analyze-scheduler.js';
 import { getCurrentBranchAsync } from '../../src/storage/git.js';
+import {
+  checkStaleness,
+  checkStalenessAsync,
+  logicalHeadBranch,
+  logicalHeadBranchAsync,
+} from '../../src/core/git-staleness.js';
 
 describe('env webhook preparation vs main repo index branch', () => {
   let root: string;
@@ -139,5 +145,64 @@ describe('env webhook preparation vs main repo index branch', () => {
     const currentBranch = await getCurrentBranchAsync(mainRepo);
     expect(currentBranch).toBe('release_9ji');
     expect(isKnownBranchMismatch(currentBranch, 'release_9ji')).toBe(false);
+  });
+
+  it('normalizes the isolation branch to the indexed source branch for staleness', async () => {
+    await prepareWebhookWorktree(
+      {
+        cloneUrl: pathToFileURL(origin).href,
+        mainRepoPath: mainRepo,
+        worktreePath,
+        sourceBranch: 'dev',
+        registryName: 'dev-project',
+      },
+      {
+        cloneOrReset: cloneOrResetToBranch,
+        ensureWorktree: ensureLocalWorktree,
+        pathExists: async () => true,
+      },
+    );
+
+    // 修复后的 meta/registry 记录源分支 dev，checkout 仍是隔离分支 dev-project。
+    const checkoutBranch = await getCurrentBranchAsync(worktreePath);
+    expect(checkoutBranch).toBe('dev-project');
+    // ensureLocalWorktree 显式写入 upstream，不依赖 branch.autoSetupMerge 配置。
+    expect(git(['config', 'branch.dev-project.merge'], worktreePath)).toBe('refs/heads/dev');
+    // run-analyze 用的是同步版归一化，这里同时覆盖 sync/async 两条路径。
+    expect(logicalHeadBranch(worktreePath, 'dev', checkoutBranch ?? undefined)).toBe('dev');
+    expect(await logicalHeadBranchAsync(worktreePath, 'dev', checkoutBranch ?? undefined)).toBe(
+      'dev',
+    );
+
+    const staleness = checkStaleness(worktreePath, devCommit, 'dev');
+    expect(staleness.status).toBe('current');
+    expect(staleness.branchMismatch).not.toBe(true);
+
+    const stalenessAsync = await checkStalenessAsync(worktreePath, devCommit, 'dev');
+    expect(stalenessAsync.status).toBe('current');
+    expect(stalenessAsync.branchMismatch).not.toBe(true);
+  });
+
+  it('ignores a registryBranch that is not the checkout upstream', async () => {
+    await prepareWebhookWorktree(
+      {
+        cloneUrl: pathToFileURL(origin).href,
+        mainRepoPath: mainRepo,
+        worktreePath,
+        sourceBranch: 'dev',
+        registryName: 'dev-project',
+      },
+      {
+        cloneOrReset: cloneOrResetToBranch,
+        ensureWorktree: ensureLocalWorktree,
+        pathExists: async () => true,
+      },
+    );
+
+    // run-analyze 守卫：调用方传入与工作区无关的分支名时必须回退到真实 checkout。
+    const checkoutBranch = await getCurrentBranchAsync(worktreePath);
+    expect(logicalHeadBranch(worktreePath, 'release_9ji', checkoutBranch ?? undefined)).toBe(
+      'dev-project',
+    );
   });
 });

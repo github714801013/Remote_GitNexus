@@ -14,6 +14,7 @@ import {
   getGraphIncompleteReasons,
   type GraphWriteCollapseVerdict,
 } from './index-freshness.js';
+import { logicalHeadBranch } from './git-staleness.js';
 import {
   resolveFtsDisableReason,
   getFtsDisabledReason,
@@ -632,6 +633,12 @@ export interface AnalyzeOptions {
    * informational label. Detached HEAD / non-git also map to the flat slot.
    */
   branch?: string;
+  /**
+   * 调用方声明的索引内容所属分支。webhook env worktree 检出的是隔离本地分支
+   * （如 `dev-oa-after`），内容被 reset 到 `origin/<源分支>`；这里传源分支，
+   * 让 meta/registry 记录用户查询的分支，而不是本地隔离标签。
+   */
+  registryBranch?: string;
   /**
    * User-provided alias for the registry `name` (#829). When set,
    * forwarded to `registerRepo` so the indexed repo is stored under
@@ -1351,7 +1358,14 @@ async function resolveWriteTarget(repoPath: string, options: AnalyzeOptions): Pr
         `Check out "${options.branch}" before indexing it, or omit --branch to index the current branch.`,
     );
   }
-  const branchLabel = options.branch ?? checkedOutBranch;
+  // env worktree 的 HEAD 是隔离本地分支（dev-<project>），内容来自源分支；
+  // 仅当 registryBranch 就是当前 checkout 的 upstream 分支时采用，避免调用方
+  // 传入与工作区无关的分支名（例如巡检在主仓上回传 webhook 源分支）。
+  const registryBranch =
+    options.registryBranch && options.registryBranch !== checkedOutBranch
+      ? logicalHeadBranch(repoPath, options.registryBranch, checkedOutBranch ?? undefined)
+      : options.registryBranch;
+  const branchLabel = options.branch ?? registryBranch ?? checkedOutBranch;
   const placement = options.branch
     ? await resolveBranchPlacement(repoPath, branchLabel, storagePath)
     : {};
