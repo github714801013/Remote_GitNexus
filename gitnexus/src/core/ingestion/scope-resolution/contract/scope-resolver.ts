@@ -16,6 +16,7 @@
  *        - fieldFallbackOnMethodLookup (default true — turn OFF for
  *          statically-typed languages; the heuristic over-connects)
  *        - elementTypeOf — container element type, by subscript or accessor
+ *        - unionMembersOf — arms of a union type, for a member every arm shares
  *        - collapseMemberCallsByCallerTarget — one edge per caller/target
  *        - populateNamespaceSiblings — cross-file implicit visibility
  *        - populateImportNamespaces — a whole-namespace import published once
@@ -310,6 +311,7 @@ import { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js'
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ConversionRankFn } from '../passes/overload-narrowing.js';
 import type { HeritageTypeArgumentSink } from '../utils/generic-instantiation.js';
+import type { TypeReferenceSuppressionReason } from '../resolution-outcome.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 
 /** A LinearizeStrategy receives the full ancestor map so C3-style
@@ -324,6 +326,31 @@ export type LinearizeStrategy = (
 
 /** Result of `ScopeResolver.arityCompatibility` — mirrors `RegistryProviders.arityCompatibility`. */
 export type ArityVerdict = 'compatible' | 'unknown' | 'incompatible';
+
+export interface UnionReceiverContext {
+  readonly declaredAtScope: ScopeId;
+  readonly position: TypeRef['lookupPosition'];
+  readonly classOfArm: (name: string) => SymbolDefinition | undefined;
+  readonly scopes: ScopeResolutionIndexes;
+  readonly parsedFiles: readonly ParsedFile[];
+  readonly incompleteBases?: ReadonlySet<string>;
+  readonly callerFile: string;
+  readonly site: ReferenceSite;
+}
+
+export interface UnionReceiver {
+  readonly arms: readonly SymbolDefinition[];
+  readonly acceptsMember: (member: SymbolDefinition) => boolean;
+}
+
+/** Authoritative binding or refusal for a provider-owned type-reference site. */
+export type TypeReferenceBinding =
+  | { readonly definition: SymbolDefinition }
+  | {
+      readonly reason: TypeReferenceSuppressionReason;
+      readonly detail: string;
+      readonly candidateIds?: readonly string[];
+    };
 
 export type ReceiverMemberResolution =
   | { readonly kind: 'resolved'; readonly definition: SymbolDefinition }
@@ -413,6 +440,9 @@ export interface UndecidedSatisfaction {
  *  questions it could not answer. */
 export interface StructuralImplementationResult {
   readonly implementations: Map<string, readonly StructuralImplementor[]>;
+  /** Concrete methods matched to contract declarations by the provider after
+   * substituting the arguments of an observed generic interface. */
+  readonly methodImplementations?: ReadonlyMap<SymbolDefinition, ReadonlySet<SymbolDefinition>>;
   readonly undecided: readonly UndecidedSatisfaction[];
 }
 
@@ -900,6 +930,22 @@ export interface ScopeResolver {
     },
   ) => void;
 
+  /** Refine ambiguous expressions once their imported declarations are known.
+   * Return replacements for the current resolution run; extraction snapshots stay reusable. */
+  readonly refineImportedReferences?: (
+    files: readonly ParsedFile[],
+    scopes: ScopeResolutionIndexes,
+    fileContents: ReadonlyMap<string, string>,
+  ) => ReadonlyMap<ReferenceSite, ReferenceSite>;
+
+  /** Bind selected type references after workspace scopes and imports are finalized.
+   * Other sites continue through the ordinary type registry. */
+  readonly bindTypeReferences?: (
+    files: readonly ParsedFile[],
+    scopes: ScopeResolutionIndexes,
+    resolutionConfig: unknown,
+  ) => ReadonlyMap<ReferenceSite, TypeReferenceBinding>;
+
   /**
    * Recognize a `super(...)`-style receiver text. Python returns
    * `/^super\s*\(/.test(t)`. Java returns `t === 'super'`. C++ may
@@ -999,6 +1045,10 @@ export interface ScopeResolver {
    */
   readonly fieldFallbackOnMethodLookup?: boolean;
 
+  /** Emit property-access edges for a unique field name when receiver typing
+   * is incomplete. Defaults to fieldFallbackOnMethodLookup when unspecified. */
+  readonly uniqueNamePropertyFallback?: boolean;
+
   /**
    * Whether the unique-name property fallback skips enum members — `Property`
    * nodes owned only by an `Enum`. Default `false`. A language whose enum
@@ -1060,6 +1110,16 @@ export interface ScopeResolver {
    * `stripTypePreservingDecoration`, so the pointer resolves.
    */
   readonly elementTypeOf?: (containerType: string, via: ElementAccessRoute) => string | undefined;
+
+  /**
+   * Prove the concrete class alternatives of a union as written at its declaration.
+   * The provider checks constructor identity and call shape. The receiver pass
+   * then requires every arm's known method-order prefix to select one declaration.
+   */
+  readonly unionMembersOf?: (
+    spelling: string,
+    context: UnionReceiverContext,
+  ) => UnionReceiver | undefined;
 
   /**
    * The type of an element reached from a call's result: a call-result
@@ -1289,6 +1349,16 @@ export interface ScopeResolver {
    * Swift — opt in.
    */
   readonly constructorCallTargetsClass?: boolean;
+
+  /** A bare constructor's selected type may come from a file-wide import or local binding.
+   * Return false only when the declaration is provably invisible at this site. */
+  readonly isBareConstructorCandidatePlausible?: (ctx: {
+    readonly callerParsed: ParsedFile;
+    readonly candidate: SymbolDefinition;
+    readonly workspaceParsedFiles: readonly ParsedFile[];
+    readonly site: ReferenceSite;
+    readonly resolutionConfig?: unknown;
+  }) => boolean;
 
   /**
    * Resolve a written constructor path in the caller's lexical scope and compilation.
@@ -1968,6 +2038,16 @@ export interface ScopeResolver {
     excludeMember?: (member: SymbolDefinition) => boolean,
   ) => ReceiverMemberResolution | undefined;
 
+  /** A selected declaration may fail to identify an invocable target at this
+   * site. A provider can prove the arguments inapplicable or report an unknown
+   * callable identity. Omission retains the selection. */
+  readonly invocationRejection?: (
+    definition: SymbolDefinition,
+    site: ReferenceSite,
+    callerFilePath: string,
+    scopes: ScopeResolutionIndexes,
+  ) => 'inapplicable' | 'unknown' | undefined;
+
   /** Identify the binary declaration of a call with no workspace receiver
    * target. Its signature is diagnostic evidence; it has no source graph node. */
   readonly externalCallTarget?: (
@@ -1985,13 +2065,25 @@ export interface ScopeResolver {
   /** Source identity of a call whose result is this site's immediate receiver.
    * Captured from the AST, never inferred by comparing expression strings.
    * Enables typing from the selected compile-time declaration; an unresolved
-   * producer must not fall back to a name-based return-type guess. A producer
-   * returned for a receiver chain that ends in index steps (`make()[0].m()`)
-   * is read through `elementTypeOf`, once per trailing index step. */
+   * producer must not fall back to a name-based return-type guess. When present,
+   * `projectIndexedResult` determines the receiver spelling and addressability
+   * from the selected result. An undefined projection declines resolution.
+   * Otherwise the shared pass applies `elementTypeOf` once per trailing
+   * index step in the receiver chain (`make()[0].m()`). */
   readonly receiverCallSite?: (
     callsite: ReferenceSite,
     scopes: ScopeResolutionIndexes,
-  ) => { readonly name: string; readonly range: ReferenceSite['atRange'] } | undefined;
+  ) =>
+    | {
+        readonly name: string;
+        readonly range: ReferenceSite['atRange'];
+        /** A provider with exact subscript evidence can project a selected result
+         * even when the call has no base receiver for the shared chain codec. */
+        readonly projectIndexedResult?: (
+          result: TypeRef,
+        ) => { spelling: string; addressable: boolean } | undefined;
+      }
+    | undefined;
 
   /** Resolve an unqualified call before implicit-receiver owner pruning.
    * Undefined declines handling; every returned result is authoritative and
@@ -2028,7 +2120,15 @@ export interface ScopeResolver {
   /** Suppress all receiver dispatch when a captured type cannot prove its
    * runtime binding. Runs before compound and simple receiver lookup; the
    * caller records a receiver-unresolved outcome. */
-  readonly suppressReceiverLookup?: (typeRef: TypeRef) => boolean;
+  readonly suppressReceiverLookup?: (
+    typeRef: TypeRef,
+    context: {
+      readonly site: ReferenceSite;
+      readonly parsed: ParsedFile;
+      readonly scopes: ScopeResolutionIndexes;
+      readonly index: WorkspaceResolutionIndex;
+    },
+  ) => boolean;
 
   /**
    * True when a WRITE site is the language's module-export DECLARATION written

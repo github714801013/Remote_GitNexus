@@ -1,4 +1,5 @@
 /** Compiler binding ownership, kept separate from successful symbol extraction. */
+import { globalAliasActivations } from './global-aliases.js';
 import {
   makeScopeId,
   type Capture,
@@ -9,7 +10,7 @@ import {
 } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { splitImportStatement } from './import-decomposer.js';
-import { interpretPythonImport, interpretPythonTypeBinding } from './interpret.js';
+import { interpretPythonImport, interpretPythonTypeBinding, PY_NAME } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
 import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
 
@@ -29,6 +30,14 @@ const CONDITIONAL = new Set([
 ]);
 /** A string annotation (PEP 484 forward reference): Python evaluates it later. */
 const isQuoted = (text: string): boolean => /^(["']).*\1$/s.test(text);
+
+const DEFERRED_NAME_RE = new RegExp(PY_NAME, 'gu');
+
+/** Deferred unions look up their arms and any enclosing typing constructors. */
+function deferredUnionNames(spelling: string): readonly string[] {
+  if (!spelling.includes('|') && !spelling.includes(',')) return [];
+  return Array.from(spelling.matchAll(DEFERRED_NAME_RE), (found) => found[0]);
+}
 
 interface Environment {
   node: SyntaxNode;
@@ -333,6 +342,22 @@ export function applyPythonLexicalBindings(
     }
     return env;
   };
+  const installedAliases = globalAliasActivations(
+    root,
+    events,
+    (event) => ownerFor(event.env, event.name) === module,
+  );
+  const activatedGlobalClaim = (
+    claim: NameClaim,
+    fallback: NameClaim,
+    owner: Environment,
+    redirected: boolean,
+  ): NameClaim => {
+    const installation = installedAliases.get(claim.name);
+    if (!installation || !redirected || owner !== module) return fallback;
+    const at = mapRange(range(installation));
+    return { ...claim, availableFrom: { startLine: at.endLine, startCol: at.endCol } };
+  };
   const globalWrites = new Set<string>();
   for (const env of environments) {
     for (const [name, redirect] of env.directives)
@@ -381,7 +406,7 @@ export function applyPythonLexicalBindings(
           }
         : claim;
     if (redirected && !event.declaration && owner === module) globalWrites.add(event.name);
-    owner.claims.push(ownerClaim);
+    owner.claims.push(activatedGlobalClaim(claim, ownerClaim, owner, redirected));
     if (event.declaration && !event.conditional) definiteDeclarations.add(ownerClaim);
     if (event.identity) {
       const imports = owner.imports.get(event.name) ?? [];
@@ -508,7 +533,12 @@ export function applyPythonLexicalBindings(
       // no single assignment proves its value type. Annotations still apply.
       const inferred = match['@type-binding.constructor'] ?? match['@type-binding.alias'];
       const typeName = match['@type-binding.name']?.text;
-      if (inferred && typeName !== undefined && globalWrites.has(typeName)) {
+      if (
+        inferred &&
+        typeName !== undefined &&
+        globalWrites.has(typeName) &&
+        !installedAliases.has(typeName)
+      ) {
         const site = byRange.get(key(inferred.range));
         if (site && ownerFor(outsideComprehension(environmentAt(site)), typeName) === module)
           return false;
@@ -652,8 +682,13 @@ export function applyPythonLexicalBindings(
         if (lookedUp && (futureAnnotations || isQuoted(written) || isQuoted(lookedUp))) {
           const unquoted = isQuoted(lookedUp) ? lookedUp.slice(1, -1) : lookedUp;
           const [head = ''] = unquoted.split(/[.[]/, 1);
-          if (boundAfter(lookupEnv, head.trim(), mapRange(range(node))))
+          const at = mapRange(range(node));
+          if (
+            boundAfter(lookupEnv, head.trim(), at) ||
+            deferredUnionNames(written).some((name) => boundAfter(lookupEnv, name, at))
+          ) {
             extra['@type.lookup-deferred'] = syntheticCapture('@type.lookup-deferred', node, '');
+          }
         }
       }
       return { ...referenceMatch, ...extra };

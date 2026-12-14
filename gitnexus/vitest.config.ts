@@ -40,9 +40,9 @@ const LBUG_DB_TESTS = [
   'test/integration/impact-context-integrity.test.ts',
   'test/integration/incremental-worktree-context.test.ts',
   'test/integration/incremental-method-integrity.test.ts',
-  'test/integration/go-incremental-method-owners.test.ts',
   'test/integration/swift-incremental-on-demand.test.ts',
   incrementalFetchRoutesTest,
+  'test/integration/fetch-url-base-incremental.test.ts',
   'test/integration/r-namespace-edit-incremental.test.ts',
   'test/integration/r-virtual-placeholder-incremental.test.ts',
   'test/integration/server-route-hook-config.test.ts',
@@ -115,6 +115,9 @@ const LBUG_DB_TESTS = [
   // file-lock exposure this project serializes (TESTING.md § Vitest
   // projects), on the Windows/macOS platforms #2915 was reported from.
   'test/integration/detect-changes-path-anchoring.test.ts',
+  // #4136. Same harness: detect_changes over a real git repo and engine,
+  // with the index holding the pre-image of the edited file.
+  'test/integration/detect-changes-pre-image.test.ts',
   // #2915. Native @ladybugdb/core via withTestLbugDB(poolAdapter:true) —
   // the wiki's graph queries executed by a real engine rather than a
   // fake that answers on `query.includes(...)`.
@@ -154,6 +157,9 @@ export default defineConfig({
     pool: 'forks',
     globals: true,
     setupFiles: ['./test/helpers/java-fixture-ownership.ts'],
+    // Keep the suite out of the developer's ~/.gitnexus (registry, uploads,
+    // auto-sync state, embedding runtime). See the helper for details.
+    globalSetup: ['./test/helpers/isolated-gitnexus-home.ts'],
     // Keep the Vitest 4 mock lifecycle while upgrading the runner to Vitest 5.
     clearMocks: false,
     // Stable test identity across the Linux/macOS/Windows execution receipts.
@@ -238,6 +244,7 @@ export default defineConfig({
         test: {
           name: 'default',
           sequence: { groupOrder: 3 },
+          // Python resolver projects and their product checks run via test:conformance:python.
           include: ['test/{unit,integration}/**/*.test.ts'],
           exclude: [...LBUG_DB_TESTS, ...CLI_E2E_TESTS],
         },
