@@ -69,6 +69,8 @@ export type NodeLabel =
 export type NodeProperties = {
   name: string;
   filePath: string;
+  /** File 节点最后提交时间（epoch 毫秒），旧索引缺省。 */
+  lastCommitAt?: number;
   startLine?: number;
   endLine?: number;
   /** Original source offsets for an exact excerpt when a definition shares its final line. */

@@ -67,6 +67,7 @@ import { toDisplayLine } from './line-display.js';
 import { shapeQueryProcessAttaches } from './query-process-attaches.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
+import { applyRecencyWeight } from '../../core/search/recency-weight.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
 import { pathSuffixOf } from './path-predicate.js';
 import type {
@@ -5041,7 +5042,37 @@ export class LocalBackend {
         scoreMap.set(key, { score: rrfScore, data });
       }
     }
-    const merged = Array.from(scoreMap.entries())
+    const candidateEntries = Array.from(scoreMap.entries());
+    const candidateFilePaths = Array.from(
+      new Set(
+        candidateEntries
+          .filter(([, item]) => !!item.data?.nodeId)
+          .map(([, item]) =>
+            typeof item.data?.filePath === 'string' ? item.data.filePath.replace(/\\/g, '/') : '',
+          )
+          .filter((filePath) => filePath.length > 0),
+      ),
+    );
+    const fileCommitTimes = await this.readFileCommitTimes(
+      repo,
+      candidateFilePaths,
+      neo4jBackendEnabled,
+    );
+    const now = Date.now();
+    const weightedEntries = candidateEntries.map(([key, item]) => {
+      if (!item.data?.nodeId) {
+        return [key, item] as [string, { score: number; data: any }];
+      }
+      const filePath =
+        typeof item.data.filePath === 'string' ? item.data.filePath.replace(/\\/g, '/') : '';
+      const adjustedScore = applyRecencyWeight(
+        item.score,
+        filePath ? fileCommitTimes.get(filePath) : undefined,
+        now,
+      );
+      return [key, { ...item, score: adjustedScore }] as [string, { score: number; data: any }];
+    });
+    const merged = weightedEntries
       .sort((a, b) => b[1].score - a[1].score || compareCodeUnits(a[0], b[0]))
       .slice(0, searchLimit);
     timer.stop(); // merge
@@ -5825,6 +5856,58 @@ export class LocalBackend {
       ...(warnings.length > 0 && { warning: warnings.join(' ') }),
       ...((enrichmentDegraded || ftsPartial) && { partial: true }),
     };
+  }
+
+  /**
+   * 批量读取候选符号所在 File 节点的 lastCommitAt；失败或旧索引缺失时返回空 Map 按中性处理。
+   */
+  private async readFileCommitTimes(
+    repo: RepoHandle,
+    filePaths: string[],
+    neo4jBackendEnabled: boolean,
+  ): Promise<Map<string, number>> {
+    const times = new Map<string, number>();
+    if (filePaths.length === 0) return times;
+    try {
+      const rows = neo4jBackendEnabled
+        ? await (
+            await import('../../core/neo4j/read-adapter.js')
+          ).executeReadCypher(
+            `UNWIND $filePaths AS p
+             MATCH (f:File {repoId: $repoId, filePath: p})
+             RETURN p AS filePath, f.lastCommitAt AS lastCommitAt`,
+            { repoId: repo.name, filePaths },
+          )
+        : await executeParameterized(
+            repo.lbugPath,
+            `MATCH (f:File)
+             WHERE f.filePath IN $filePaths
+             RETURN f.filePath AS filePath, f.lastCommitAt AS lastCommitAt`,
+            { filePaths },
+          );
+      for (const row of rows) {
+        const rawPath = row?.filePath ?? row?.[0];
+        if (typeof rawPath !== 'string' || !rawPath) continue;
+        const rawTime = row?.lastCommitAt ?? row?.[1];
+        const numericTime =
+          typeof rawTime === 'object' &&
+          rawTime !== null &&
+          typeof (rawTime as any).toNumber === 'function'
+            ? (rawTime as any).toNumber()
+            : rawTime;
+        const lastCommitAt = Number(numericTime);
+        if (Number.isFinite(lastCommitAt) && lastCommitAt > 0) {
+          times.set(rawPath.replace(/\\/g, '/'), lastCommitAt);
+        }
+      }
+    } catch (err) {
+      // 旧索引或旧 lbug File 表可能没有 lastCommitAt 列，按中性处理，不影响查询
+      logger.debug(
+        { err: err instanceof Error ? err.message : String(err), repo: repo.name },
+        'GitNexus: file commit time lookup degraded',
+      );
+    }
+    return times;
   }
 
   /**
