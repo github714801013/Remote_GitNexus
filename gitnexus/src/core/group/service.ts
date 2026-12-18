@@ -22,7 +22,8 @@ import {
 } from '../../storage/repo-manager.js';
 import { crossRepoCompleteness } from './completeness.js';
 import { recordedMatchStages, recordedRepoList } from './completeness.js';
-import { GroupNotFoundError, loadGroupConfig } from './config-parser.js';
+import { AUTO_GLOBAL_GROUP_NAME, isAutoGlobalGroup, resolveGroupConfig } from './auto-group.js';
+import { GroupNotFoundError } from './config-parser.js';
 import {
   fileMatchesServicePrefix,
   normalizeServicePrefix,
@@ -538,12 +539,16 @@ export class GroupService {
     const name = typeof params.name === 'string' ? params.name.trim() : '';
     if (!name) {
       const groups = await listGroups();
-      return { groups };
+      const hasExplicitGlobal = groups.includes(AUTO_GLOBAL_GROUP_NAME);
+      return {
+        groups: hasExplicitGlobal ? groups : [...groups, AUTO_GLOBAL_GROUP_NAME],
+        ...(hasExplicitGlobal ? {} : { autoGroups: [AUTO_GLOBAL_GROUP_NAME] }),
+      };
     }
-    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
+    const gitnexusDir = getDefaultGitnexusDir();
     let config: GroupConfig;
     try {
-      config = await loadGroupConfig(groupDir);
+      config = await resolveGroupConfig(name, gitnexusDir);
     } catch (err) {
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
@@ -554,6 +559,7 @@ export class GroupService {
       description: config.description,
       repos: config.repos,
       links: config.links,
+      ...(isAutoGlobalGroup(name, gitnexusDir) ? { auto: true } : {}),
     };
   }
 
@@ -567,10 +573,11 @@ export class GroupService {
     if ('error' in exactOnly) return exactOnly;
     const retired = rejectRetiredSyncParams(params);
     if (retired) return retired;
-    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
+    const gitnexusDir = getDefaultGitnexusDir();
+    const groupDir = getGroupDir(gitnexusDir, name);
     let config: GroupConfig;
     try {
-      config = await loadGroupConfig(groupDir);
+      config = await resolveGroupConfig(name, gitnexusDir);
     } catch (err) {
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
@@ -633,7 +640,26 @@ export class GroupService {
   async groupContracts(params: Record<string, unknown>): Promise<unknown> {
     const name = String(params.name ?? '').trim();
     if (!name) return { error: 'name is required' };
-    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
+    const gitnexusDir = getDefaultGitnexusDir();
+    const groupDir = getGroupDir(gitnexusDir, name);
+    // 显式 group.yaml 存在时保持既有“按产物读取”行为；无显式配置时经统一入口校验
+    // missing 组与自动 global 组。
+    let hasExplicitConfig = true;
+    try {
+      await fsp.stat(path.join(groupDir, 'group.yaml'));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      hasExplicitConfig = false;
+    }
+    if (!hasExplicitConfig) {
+      try {
+        await resolveGroupConfig(name, gitnexusDir);
+      } catch (err) {
+        if (err instanceof GroupNotFoundError)
+          return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
+        throw err;
+      }
+    }
     const loaded = await loadContractRegistryResilient(groupDir);
     if (loaded.ok === false) {
       if (loaded.error.includes('No contracts.json')) {
@@ -742,10 +768,9 @@ export class GroupService {
     }
     const chain_depth = parsedChainDepth.value;
 
-    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
     let config: GroupConfig;
     try {
-      config = await loadGroupConfig(groupDir);
+      config = await resolveGroupConfig(name, getDefaultGitnexusDir());
     } catch (e) {
       if (e instanceof GroupNotFoundError)
         return {
@@ -849,10 +874,9 @@ export class GroupService {
     const chain_depth = parsedChainDepth.value;
     const subgroup = typeof params.subgroup === 'string' ? params.subgroup : undefined;
     const subgroupExact = params.subgroupExact === true;
-    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
     let config: GroupConfig;
     try {
-      config = await loadGroupConfig(groupDir);
+      config = await resolveGroupConfig(name, getDefaultGitnexusDir());
     } catch (err) {
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
@@ -950,10 +974,11 @@ export class GroupService {
   async groupStatus(params: Record<string, unknown>): Promise<unknown> {
     const name = String(params.name ?? '').trim();
     if (!name) return { error: 'name is required' };
-    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
+    const gitnexusDir = getDefaultGitnexusDir();
+    const groupDir = getGroupDir(gitnexusDir, name);
     let config: GroupConfig;
     try {
-      config = await loadGroupConfig(groupDir);
+      config = await resolveGroupConfig(name, gitnexusDir);
     } catch (err) {
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };

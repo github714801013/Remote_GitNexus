@@ -5,6 +5,7 @@ import path from 'node:path';
 import { GroupService } from '../../../src/core/group/service.js';
 import { runGroupImpact } from '../../../src/core/group/cross-impact.js';
 import { runGroupTrace } from '../../../src/core/group/cross-trace.js';
+import { resolveAtGroupMemberRepoPath } from '../../../src/core/group/resolve-at-member.js';
 import { listGroups } from '../../../src/core/group/storage.js';
 import { makeGroupToolPort } from './fixtures.js';
 
@@ -167,7 +168,21 @@ links: []
     expect(port.resolveRepo).toHaveBeenCalledWith('repo-a');
   });
 
-  it('其他组缺省仍返回 not found（groupContracts 也走统一解析入口）', async () => {
+  it('@global 成员路由统一解析自动组且不写盘', async () => {
+    writeRegistry(['repo-b', 'repo-a']);
+
+    await expect(resolveAtGroupMemberRepoPath('global', undefined)).resolves.toEqual({
+      ok: true,
+      repoPath: 'repo-a',
+    });
+    await expect(resolveAtGroupMemberRepoPath('global', 'repo-b')).resolves.toEqual({
+      ok: true,
+      repoPath: 'repo-b',
+    });
+    expect(fs.existsSync(path.join(home, 'groups', 'global'))).toBe(false);
+  });
+
+  it('其他组缺省仍返回 not found', async () => {
     writeRegistry(['repo-a']);
     const service = new GroupService(makeGroupToolPort(home));
 
@@ -178,6 +193,9 @@ links: []
       error: 'Group "missing" not found. Run group_list to see configured groups.',
     });
     await expect(service.groupStatus({ name: 'missing' })).resolves.toEqual({
+      error: 'Group "missing" not found. Run group_list to see configured groups.',
+    });
+    await expect(service.groupQuery({ name: 'missing', query: 'auth' })).resolves.toEqual({
       error: 'Group "missing" not found. Run group_list to see configured groups.',
     });
     expect(fs.existsSync(path.join(home, 'groups', 'missing'))).toBe(false);

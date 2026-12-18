@@ -23,7 +23,8 @@
  *    docs/plans/2026-06-18-002-feat-unified-pdg-impact-evaluation-plan.md.
  */
 
-import { GroupNotFoundError, loadGroupConfig } from './config-parser.js';
+import { resolveGroupConfig } from './auto-group.js';
+import { GroupNotFoundError } from './config-parser.js';
 import { getGroupDir } from './storage.js';
 import {
   bridgeProvenanceUnknown,
@@ -768,7 +769,7 @@ export async function runGroupTrace(
   const groupDir = getGroupDir(deps.gitnexusDir, p.name);
   let config: GroupConfig;
   try {
-    config = await loadGroupConfig(groupDir);
+    config = await resolveGroupConfig(p.name, deps.gitnexusDir);
   } catch (e) {
     if (e instanceof GroupNotFoundError) {
       return {

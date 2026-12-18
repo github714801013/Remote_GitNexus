@@ -773,6 +773,8 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
     groupDir && persisting ? await readRegistryIdentity(groupDir) : ABSENT_REGISTRY;
 
   if (groupDir && persisting) {
+    // 首次同步自动组时 groups/<name> 可能尚不存在；锁目录与产物写入都依赖它。
+    await fs.mkdir(groupDir, { recursive: true });
     await withGroupSyncLock(groupDir, async () => {
       if (everyRepoFailed) {
         // R9, the half the lock does not fix: serializing is not ordering.
