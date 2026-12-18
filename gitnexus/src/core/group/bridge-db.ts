@@ -1296,7 +1296,8 @@ export async function writeBridgeUnlocked(
         confidence: $confidence,
         contractId: $contractId,
         fromRepo: $fromRepo,
-        toRepo: $toRepo
+        toRepo: $toRepo,
+        serviceName: $serviceName
       }]->(b)
     `,
             {
@@ -1307,6 +1308,7 @@ export async function writeBridgeUnlocked(
               contractId: link.contractId,
               fromRepo: link.from.repo,
               toRepo: link.to.repo,
+              serviceName: link.serviceName ?? '',
             },
           );
           report.linksInserted++;

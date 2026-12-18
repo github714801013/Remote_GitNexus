@@ -12,6 +12,16 @@ export type ContractType =
 export type ManifestContractType = Exclude<ContractType, 'graphql'>;
 export type MatchType = 'exact' | 'manifest' | 'wildcard';
 export type ContractRole = 'provider' | 'consumer';
+export type ServiceNameSource = 'spring.application.name' | 'module' | 'repo' | 'feign';
+
+/** 契约注册表中的服务节点摘要（规范化名 + 展示名 + 所在仓库/边界与来源）。 */
+export interface ServiceNode {
+  serviceName: string;
+  displayName: string;
+  repo: string;
+  service?: string;
+  source?: ServiceNameSource;
+}
 
 export interface GroupConfig {
   version: number;
@@ -62,6 +72,12 @@ export interface MatchingConfig {
    * @default false
    */
   exclude_links_param_only_paths?: boolean;
+  /** 低于该可信度的契约不参与跨仓链接，范围 0..1，默认 0。 */
+  min_confidence?: number;
+  /** 规范化服务名命中任一端时排除该契约的匹配。 */
+  exclude_services?: string[];
+  /** 组内仓库路径命中任一端时排除该契约的匹配。 */
+  exclude_repos?: string[];
 }
 
 export interface SymbolRef {
@@ -97,6 +113,8 @@ export interface CrossLink {
   contractId: string;
   matchType: MatchType;
   confidence: number;
+  /** 匹配到的规范化服务名（消费者目标服务或提供方服务）；双方都缺失时省略。 */
+  serviceName?: string;
   /**
    * `true` when the PROVIDER endpoint (`to`) has no resolved graph symbol —
    * empty `symbolUid` / `symbolRef` at sync time (e.g. the handler failed to
@@ -149,6 +167,8 @@ export interface ContractRegistry {
    * "re-sync without exactOnly", not "fix the unreadable repo".
    */
   suppressedMatchStages?: MatchType[];
+  /** 由带 `meta.serviceName` 的契约汇总得到的服务节点摘要；旧 JSON 缺失时省略。 */
+  services?: ServiceNode[];
   contracts: StoredContract[];
   crossLinks: CrossLink[];
 }
@@ -272,6 +292,7 @@ export interface CrossRepoImpact {
     type: ContractType;
     match_type: MatchType;
     confidence: number;
+    serviceName?: string;
   };
   by_depth: Record<string, unknown[]>;
   affected_processes: string[];

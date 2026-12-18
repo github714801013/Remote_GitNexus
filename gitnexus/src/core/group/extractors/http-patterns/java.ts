@@ -882,6 +882,7 @@ function directSpringDetections(
   route: MethodRouteAnnotation,
   path: string,
   mappingFor: ReturnType<typeof springTypeMappings>,
+  feignServiceFor?: (mapping: ReturnType<typeof mappingFor>) => string | undefined,
 ): HttpDetection[] {
   const owner = springMethodOwner(route.methodNode);
   if (!owner) return [];
@@ -890,6 +891,7 @@ function directSpringDetections(
   if (owner.type === 'interface_declaration') {
     if (!mapping.isFeign || mapping.rejectedClient || !route.feignHttpMethod) return [];
     const method = route.feignHttpMethod;
+    const serviceName = feignServiceFor?.(mapping);
     return (mapping.clientPrefix?.paths ?? ['']).map((prefix) => ({
       role: 'consumer',
       framework: OPENFEIGN_FRAMEWORK,
@@ -898,6 +900,7 @@ function directSpringDetections(
       name: route.methodName,
       line: route.methodNode.startPosition.row + 1,
       confidence: FEIGN_CONFIDENCE,
+      ...(serviceName ? { serviceName } : {}),
     }));
   }
   if (!ownerServes(owner, mappingFor)) return [];
@@ -1304,6 +1307,31 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       opts?: ResolveConsumerOptions,
     ): string | null => boundedConsumerPath(resolveConstOrConcat(node, opts));
 
+    const resolveFeignServiceName = (
+      mapping: ReturnType<typeof mappingFor>,
+    ): string | undefined => {
+      const spec = mapping.clientService;
+      if (!spec || spec.invalid || spec.candidates.length === 0) return undefined;
+      let resolved: string | undefined;
+      for (const operands of spec.candidates) {
+        let value: string | null;
+        if (operands.every((op) => op.kind === 'literal')) {
+          value = operands.map((op) => (op.kind === 'literal' ? op.value : '')).join('');
+        } else {
+          const constants = getConsumerFoldConstants();
+          if (!constants) return undefined;
+          value = foldJavaOperands(effectiveFileRel, operands, constants);
+        }
+        if (value === null) return undefined;
+        const trimmed = value.trim();
+        // 占位符/SpEL/未解析表达式不猜测。
+        if (!trimmed || /\$\{|#\{|@[^@\s]+@/.test(trimmed)) return undefined;
+        if (resolved !== undefined && resolved !== trimmed) return undefined;
+        resolved = trimmed;
+      }
+      return resolved;
+    };
+
     for (const route of methodRoutes) {
       let path = route.rawPath;
       if (route.pathOperands) {
@@ -1312,7 +1340,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
         if (resolved === null) continue;
         path = resolved;
       }
-      out.push(...directSpringDetections(route, path, mappingFor));
+      out.push(...directSpringDetections(route, path, mappingFor, resolveFeignServiceName));
     }
 
     // Native Feign also supports interfaces without the Spring Cloud client annotation.
@@ -1323,6 +1351,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       if (mapping.rejectedClient) continue;
       const base = mapping.isFeign ? mapping.clientPrefix : mapping.prefix;
       const prefixes = base?.paths ?? [''];
+      const serviceName = resolveFeignServiceName(mapping);
       for (const prefix of prefixes) {
         out.push({
           role: 'consumer',
@@ -1332,6 +1361,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
           name: requestLine.methodName,
           line: requestLine.methodNode.startPosition.row + 1,
           confidence: REQUEST_LINE_CONFIDENCE,
+          ...(serviceName ? { serviceName } : {}),
         });
       }
     }

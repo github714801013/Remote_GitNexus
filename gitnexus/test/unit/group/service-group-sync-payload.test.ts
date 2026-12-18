@@ -88,6 +88,7 @@ const syncResult = (overrides: Partial<SyncResult> = {}): SyncResult => ({
   repoSnapshots: {},
   suppressedMatchStages: [],
   registryOutcome: 'written',
+  services: [],
   ...overrides,
 });
 

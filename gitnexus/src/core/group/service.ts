@@ -38,6 +38,7 @@ import type {
   ContractRegistry,
   CrossLink,
   GroupConfig,
+  ServiceNode,
   GroupContextResult,
   StoredContract,
 } from './types.js';
@@ -247,6 +248,36 @@ function filterQueryByServicePrefix(
   return { processes, process_symbols: symbols };
 }
 
+function recordedServiceNodes(raw: unknown): ServiceNode[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ServiceNode[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const node = item as Record<string, unknown>;
+    if (
+      typeof node.serviceName !== 'string' ||
+      !node.serviceName.trim() ||
+      typeof node.displayName !== 'string' ||
+      typeof node.repo !== 'string' ||
+      !node.repo.trim()
+    ) {
+      continue;
+    }
+    out.push({
+      serviceName: node.serviceName,
+      displayName: node.displayName,
+      repo: node.repo,
+      ...(typeof node.service === 'string' && node.service
+        ? { service: node.service }
+        : {}),
+      ...(typeof node.source === 'string' && node.source
+        ? { source: node.source as ServiceNode['source'] }
+        : {}),
+    });
+  }
+  return out.length ? out : undefined;
+}
+
 function isCrossLink(raw: unknown): raw is CrossLink {
   if (!raw || typeof raw !== 'object') return false;
   const o = raw as Record<string, unknown>;
@@ -355,6 +386,7 @@ async function loadContractRegistryResilient(
   // Bound once: the gate is a full array scan and the ternary below used it twice.
   const recordedUnreadable = recordedRepoList(base.unreadableRepos);
   const recordedSuppressed = recordedMatchStages(base.suppressedMatchStages);
+  const recordedServices = recordedServiceNodes(base.services);
   // Present-but-unreadable is NOT the same as absent. `recordedMatchStages` is
   // all-or-nothing, so garbage collapses to `undefined` — and a consumer that
   // reads `undefined` as "nothing was suppressed" would throw that safety away
@@ -388,6 +420,7 @@ async function loadContractRegistryResilient(
     // by field with no spread of `base`, so a new on-disk field is dropped
     // unless it is named here.
     ...(recordedSuppressed ? { suppressedMatchStages: recordedSuppressed } : {}),
+    ...(recordedServices ? { services: recordedServices } : {}),
     contracts,
     crossLinks,
   };
@@ -661,6 +694,7 @@ export class GroupService {
       ...(registry.suppressedMatchStages
         ? { suppressedMatchStages: registry.suppressedMatchStages }
         : {}),
+      ...(registry.services?.length ? { services: registry.services } : {}),
       // The structured triple, verbatim from the impact surface (KTD10):
       // `truncated` always, `truncationReason` + `riskEpistemic` with it.
       ...truncation,

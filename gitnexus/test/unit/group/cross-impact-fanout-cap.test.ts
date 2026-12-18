@@ -18,6 +18,7 @@ import path from 'node:path';
 import type { BridgeHandle } from '../../../src/core/group/types.js';
 import type { GroupToolPort } from '../../../src/core/group/service.js';
 import { makeGroupToolPort, writeGroupYaml } from './fixtures.js';
+import { BRIDGE_SCHEMA_VERSION } from '../../../src/core/group/bridge-schema.js';
 
 const bridgeHandle = {
   _db: {},
@@ -34,7 +35,7 @@ vi.mock('../../../src/core/group/bridge-db.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/core/group/bridge-db.js')>();
   return {
     ...actual,
-    readBridgeMeta: vi.fn(async () => ({ version: 1, generatedAt: '', missingRepos: [] })),
+    readBridgeMeta: vi.fn(async () => ({ version: BRIDGE_SCHEMA_VERSION, generatedAt: '', missingRepos: [] })),
     getCachedBridgeReadOnly: vi.fn(async () => bridgeHandle),
     queryBridge: vi.fn(async () => bridgeRows.value),
     closeBridgeDb: vi.fn(async () => undefined),
@@ -121,7 +122,7 @@ describe('group impact fan-out is bounded by a count, not by the clock (#2787)',
     // AFTER `bridge.lbug`, which is the order a real sync produces.
     await fsp.writeFile(
       path.join(groupDir, 'meta.json'),
-      JSON.stringify({ version: 1, generatedAt: '', missingRepos: [] }),
+      JSON.stringify({ version: BRIDGE_SCHEMA_VERSION, generatedAt: '', missingRepos: [] }),
     );
   });
 

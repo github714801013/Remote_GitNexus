@@ -1,5 +1,9 @@
 import type Parser from 'tree-sitter';
-import { javaRouteStringLiteral } from '../../route-extractors/java-const-resolver.js';
+import {
+  javaRouteStringLiteral,
+  parseJavaConstOperands,
+  type Operand,
+} from '../../route-extractors/java-const-resolver.js';
 import { normalizeExtractedRoutePath } from '../../route-extractors/route-path.js';
 import {
   isClassLevelMappingAnnotation,
@@ -179,6 +183,7 @@ function readMappingMembers(args: Parser.SyntaxNode, feign: boolean) {
   for (const child of args.namedChildren) {
     if (child.isExtra) continue;
     const key = child.childForFieldName('key') ?? undefined;
+    // Feign 的 `path` 是唯一路径前缀；位置参数/value/name 表示服务名，不能当路径。
     if (feign ? !key || memberKeyName(key) !== 'path' : !isPathArgument(key)) continue;
     const arms = readPrefixArms(child.childForFieldName('value') ?? child);
     if (!arms) continue;
@@ -280,6 +285,38 @@ function composedPrefix(
   return result;
 }
 
+/** `@FeignClient` 的 value/name/位置参数操作数；常量折叠在调用方（java.ts）完成。 */
+export interface FeignClientServiceArgs {
+  candidates: Operand[][];
+  invalid: boolean;
+}
+
+function readFeignClientService(
+  annotation: Parser.SyntaxNode,
+): FeignClientServiceArgs | undefined {
+  const args = annotation.childForFieldName('arguments');
+  if (!args) return undefined;
+  const candidates: Operand[][] = [];
+  let invalid = false;
+  for (const child of args.namedChildren) {
+    if (child.isExtra) continue;
+    const key = child.childForFieldName('key') ?? undefined;
+    if (key) {
+      const name = memberKeyName(key);
+      if (name !== 'value' && name !== 'name') continue;
+    }
+    const valueNode = child.childForFieldName('value') ?? child;
+    const operands = parseJavaConstOperands(valueNode);
+    if (!operands || operands.length === 0) {
+      invalid = true;
+      continue;
+    }
+    candidates.push(operands);
+  }
+  if (!candidates.length && !invalid) return undefined;
+  return { candidates, invalid };
+}
+
 function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
   const annotations = declarationAnnotations(owner);
   const mvc = annotations.find((ann) => isTypeMapping(ann, bind));
@@ -287,6 +324,7 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
   const candidates = mvc ? [] : annotations.map((ann) => bind.mappingPaths?.(ann));
   const prefix = mvc ? readMemberPrefixes(mvc, false) : composedPrefix(candidates);
   const clientPrefix = client && readMemberPrefixes(client, true);
+  const clientService = client && readFeignClientService(client);
   const inheritsPrefix =
     owner.childForFieldName('superclass') ||
     owner.namedChildren.some((node) => node.type === 'extends_interfaces');
@@ -312,6 +350,7 @@ function readTypeMapping(owner: Parser.SyntaxNode, bind: AnnotationBinder) {
   return {
     prefix,
     clientPrefix,
+    clientService,
     emptyFoldPrefix,
     isController,
     isFeign: client !== undefined,

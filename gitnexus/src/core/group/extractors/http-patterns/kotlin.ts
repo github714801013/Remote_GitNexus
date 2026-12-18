@@ -1432,6 +1432,72 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
       const feignClassIds = new Set<number>();
       const blockedFeignClients = collectFeignUnfoldablePathClassIds(tree);
       const feignPrefixByClassId = new Map<number, string[]>();
+      const feignServiceByClassId = new Map<number, string>();
+      const resolveFeignServiceAnnotation = (
+        annotation: Parser.SyntaxNode,
+      ): string | undefined => {
+        const invocation =
+          annotation.namedChildren.find((c) => c.type === 'constructor_invocation') ??
+          annotation;
+        const args = invocation.namedChildren.find((c) => c.type === 'value_arguments');
+        if (!args) return undefined;
+        let resolved: string | undefined;
+        let invalid = false;
+        for (const arg of args.namedChildren) {
+          if (arg.type !== 'value_argument') continue;
+          const first = arg.namedChild(0);
+          if (!first) continue;
+          const named = arg.children.some((c) => c.type === '=');
+          let expr: Parser.SyntaxNode | null;
+          if (named) {
+            if (first.type !== 'simple_identifier') continue;
+            if (first.text !== 'value' && first.text !== 'name') continue;
+            expr = arg.namedChild(1);
+          } else {
+            expr = first;
+          }
+          if (!expr) {
+            invalid = true;
+            continue;
+          }
+          let value = readablePath(expr);
+          if (value === null) {
+            if (!FOLDABLE_PATH_EXPRESSIONS.has(expr.type) || !fileKey) {
+              invalid = true;
+              continue;
+            }
+            const index = getFoldIndex();
+            const operands = parseKotlinConstOperands(expr);
+            if (!index || !operands) {
+              invalid = true;
+              continue;
+            }
+            value = foldKotlinOperands(
+              fileKey,
+              operands,
+              index.repo,
+              kotlinEnclosingTypeNames(annotation),
+              index,
+            );
+            if (value === null || NEEDS_RESOLUTION.test(value) || !value.trim()) {
+              invalid = true;
+              continue;
+            }
+          }
+          const trimmed = value.trim();
+          if (!trimmed) {
+            invalid = true;
+            continue;
+          }
+          if (resolved !== undefined && resolved !== trimmed) {
+            invalid = true;
+            continue;
+          }
+          resolved = trimmed;
+        }
+        if (invalid) return undefined;
+        return resolved;
+      };
       for (const match of runCompiledPatterns(SPRING_FEIGN_CLIENT_PATTERNS, tree)) {
         const classNode = match.captures.class;
         if (!classNode || !denotesFramework(match.captures.ann, 'FeignClient')) continue;
@@ -1440,6 +1506,12 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         const prefixNode = match.captures.prefix;
         const prefix = prefixNode ? readablePath(prefixNode) : null;
         if (prefix !== null) pushPrefix(feignPrefixByClassId, classNode.id, prefix);
+        let annotation: Parser.SyntaxNode | undefined = match.captures.ann;
+        while (annotation && annotation.type !== 'annotation') annotation = annotation.parent;
+        if (annotation && !feignServiceByClassId.has(classNode.id)) {
+          const serviceName = resolveFeignServiceAnnotation(annotation);
+          if (serviceName) feignServiceByClassId.set(classNode.id, serviceName);
+        }
       }
       const httpExchangePrefixByClassId = new Map<number, string[]>();
       for (const match of runCompiledPatterns(SPRING_CONST_CLASS_PREFIX_PATTERNS, tree)) {
@@ -1545,6 +1617,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
           // SpringMvcContract rejects a type-level MVC mapping on a Feign client.
           if (blockedFeignClients.has(enclosingClass.id)) continue;
           const prefixes = feignPrefixByClassId.get(enclosingClass.id) ?? [''];
+          const serviceName = feignServiceByClassId.get(enclosingClass.id);
           for (const prefix of prefixes) {
             out.push({
               role: 'consumer',
@@ -1554,6 +1627,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
               name: nameNode?.text ?? null,
               line: methodNode.startPosition.row + 1,
               confidence: FEIGN_CONFIDENCE,
+              ...(serviceName ? { serviceName } : {}),
             });
           }
           continue;
@@ -1738,6 +1812,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
         if (!feignPrefixes && classesWithUnfoldablePrefix.has(enclosingClass.id)) continue;
         // Plain Feign interfaces using the native contract also use this lane.
         const prefixes = feignPrefixes ?? prefixByClassId.get(enclosingClass.id) ?? [''];
+        const serviceName = feignServiceByClassId.get(enclosingClass.id);
         for (const prefix of prefixes) {
           out.push({
             role: 'consumer',
@@ -1746,6 +1821,7 @@ function buildKotlinPlugin(language: Parser.Language): HttpLanguagePlugin {
             path: joinPath(prefix, parsed.path),
             name: nameNode?.text ?? null,
             confidence: REQUEST_LINE_CONFIDENCE,
+            ...(serviceName ? { serviceName } : {}),
           });
         }
       }

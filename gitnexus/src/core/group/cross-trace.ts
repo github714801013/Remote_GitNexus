@@ -81,6 +81,7 @@ export interface BridgeCrossing {
   contractType: string;
   matchType: string;
   confidence: number;
+  serviceName?: string;
 }
 
 export interface GroupTraceEndpoint {
@@ -340,7 +341,8 @@ RETURN consumer.symbolUid AS consumerUid,
        l.matchType AS matchType,
        l.confidence AS confidence,
        l.contractId AS contractId,
-       consumer.type AS contractType
+       consumer.type AS contractType,
+       l.serviceName AS serviceName
 ORDER BY l.confidence DESC, contractId, consumerUid, providerUid
 LIMIT ${MAX_CROSSINGS_TO_TRY + 1}
 `;
@@ -362,7 +364,8 @@ RETURN consumer.symbolUid AS consumerUid,
        l.matchType AS matchType,
        l.confidence AS confidence,
        l.contractId AS contractId,
-       consumer.type AS contractType
+       consumer.type AS contractType,
+       l.serviceName AS serviceName
 ORDER BY l.confidence DESC, contractId, consumerUid, providerUid
 LIMIT ${MAX_CROSSINGS_TO_TRY + 1}
 `;
@@ -379,6 +382,7 @@ interface CrossingRow {
   /** Populated only by the destination query (CY_CROSSINGS_FROM). */
   providerRepo?: string;
   providerName?: string;
+  serviceName?: string;
 }
 
 function rowToCrossing(r: Record<string, unknown>): CrossingRow | null {
@@ -393,6 +397,9 @@ function rowToCrossing(r: Record<string, unknown>): CrossingRow | null {
   const providerUid = String(r.providerUid ?? r[1] ?? '');
   if (!consumerUid && !consumerFile) return null;
   if (!providerUid && !providerFile) return null;
+  const rawServiceName =
+    r.serviceName !== undefined ? r.serviceName : r[8] !== undefined ? r[8] : '';
+  const serviceName = rawServiceName === null ? '' : String(rawServiceName);
   return {
     consumerUid,
     providerUid,
@@ -402,6 +409,7 @@ function rowToCrossing(r: Record<string, unknown>): CrossingRow | null {
     confidence: Number(r.confidence ?? r[5] ?? 0),
     contractId: String(r.contractId ?? r[6] ?? ''),
     contractType: String(r.contractType ?? r[7] ?? 'custom'),
+    ...(serviceName ? { serviceName } : {}),
   };
 }
 
@@ -454,6 +462,9 @@ function destRowToCrossing(r: Record<string, unknown>): CrossingRow | null {
   // Only the consumer side must be anchorable here — the provider endpoint is
   // reported (by name/file), not traced into, so an empty provider uid is fine.
   if (!consumerUid && !consumerFile) return null;
+  const rawServiceName =
+    r.serviceName !== undefined ? r.serviceName : r[10] !== undefined ? r[10] : '';
+  const serviceName = rawServiceName === null ? '' : String(rawServiceName);
   return {
     consumerUid,
     providerUid: String(r.providerUid ?? r[1] ?? ''),
@@ -465,6 +476,7 @@ function destRowToCrossing(r: Record<string, unknown>): CrossingRow | null {
     confidence: Number(r.confidence ?? r[7] ?? 0),
     contractId: String(r.contractId ?? r[8] ?? ''),
     contractType: String(r.contractType ?? r[9] ?? 'custom'),
+    ...(serviceName ? { serviceName } : {}),
   };
 }
 
@@ -1082,6 +1094,7 @@ async function stitchCrossRepo(
         contractType: crossing.contractType,
         matchType: crossing.matchType,
         confidence: crossing.confidence,
+        ...(crossing.serviceName ? { serviceName: crossing.serviceName } : {}),
       };
 
       if (usedFileFallback) notes.push(TRACE_NOTES.fileBoundaryFallback);
@@ -1338,6 +1351,7 @@ async function stitchToDestination(
             contractType: crossing.contractType,
             matchType: crossing.matchType,
             confidence: crossing.confidence,
+            ...(crossing.serviceName ? { serviceName: crossing.serviceName } : {}),
           },
         ],
         hopCount: edgesA.length + 1,

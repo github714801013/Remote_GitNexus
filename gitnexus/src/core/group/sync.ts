@@ -30,6 +30,7 @@ import type {
   CrossLink,
   GroupManifestLink,
   MatchType,
+  ServiceNode,
 } from './types.js';
 import { HttpRouteExtractor } from './extractors/http-route-extractor.js';
 import { GraphqlExtractor } from './extractors/graphql-extractor.js';
@@ -47,6 +48,7 @@ import {
 } from './matching.js';
 import type { WildcardMatchResult } from './matching.js';
 import { detectServiceBoundaries, assignService } from './service-boundary-detector.js';
+import { collectServiceNodes } from './service-discovery.js';
 import type { CypherExecutor } from './contract-extractor.js';
 import { applyDegradedFlag } from './normalization.js';
 import { getContractRegistryPath, readContractRegistry, writeContractRegistry } from './storage.js';
@@ -150,6 +152,8 @@ export interface SyncResult {
    * (0 contracts, 0 cross-links)" about a file it had deliberately left alone.
    */
   registryOutcome: RegistryWriteOutcome;
+  /** 由带 `meta.serviceName` 的契约汇总得到的服务节点摘要，本次同步始终返回数组。 */
+  services: ServiceNode[];
 }
 
 export function stableRepoPoolId(entry: RegistryEntry, allEntries: RegistryEntry[]): string {
@@ -694,7 +698,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
   // rather than silently dropped from the count.
   const wildcard: WildcardMatchResult = opts?.exactOnly
     ? { matched: [], remaining: unmatched }
-    : runWildcardMatch(unmatched, providerIndex);
+    : runWildcardMatch(unmatched, providerIndex, config.matching);
   // Measured, not assumed: `[]` says this run suppressed nothing, which is a
   // different statement from a registry that never recorded the field at all.
   const suppressedMatchStages: MatchType[] = opts?.exactOnly ? ['wildcard'] : [];
@@ -707,6 +711,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
     applyDegradedFlag,
   );
   const allContracts: StoredContract[] = autoContracts.map(withoutDeclaredProvider);
+  const services = collectServiceNodes(allContracts);
 
   const registry: ContractRegistry = {
     version: 1,
@@ -726,6 +731,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
     // the marker of the sync that actually produced its contracts instead of
     // being relabelled with this run's request.
     suppressedMatchStages,
+    ...(services.length ? { services } : {}),
     contracts: allContracts,
     crossLinks,
   };
@@ -960,5 +966,6 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
     degradedLinks: crossLinks.filter((l) => l.degraded === true).length,
     repoSnapshots,
     registryOutcome,
+    services,
   };
 }
