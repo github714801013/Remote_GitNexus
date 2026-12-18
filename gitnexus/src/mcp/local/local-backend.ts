@@ -6203,10 +6203,11 @@ export class LocalBackend {
       const { isNeo4jBackendEnabled } = await import('../../core/neo4j/config.js');
       if (isNeo4jBackendEnabled()) {
         const { embedQuery } = await import('../core/embedder.js');
-        const queryVec = await embedQuery(query);
-        const { semanticSearch: neo4jSemanticSearch } =
-          await import('../../core/neo4j/embedding-adapter.js');
-        return await neo4jSemanticSearch(repo.name, queryVec, limit);
+        const { cachedEmbedQuery } = await import('../../core/search/query-embedding-cache.js');
+        const queryVec = await cachedEmbedQuery(query, embedQuery);
+        const { semanticSearchNeo4jAdaptive } =
+          await import('../../core/neo4j/search-adapter.js');
+        return await semanticSearchNeo4jAdaptive(repo.name, queryVec, limit);
       }
       if (repo.generationUnknown) {
         if (degraded)
