@@ -85,7 +85,8 @@ RETURN consumer.repo AS neighborRepo,
        l.matchType AS matchType,
        l.confidence AS confidence,
        l.contractId AS contractId,
-       consumer.type AS contractType
+       consumer.type AS contractType,
+       l.serviceName AS serviceName
 `;
 
 const CY_NEIGHBORS_DOWNSTREAM = `
@@ -99,7 +100,8 @@ RETURN provider.repo AS neighborRepo,
        l.matchType AS matchType,
        l.confidence AS confidence,
        l.contractId AS contractId,
-       provider.type AS contractType
+       provider.type AS contractType,
+       l.serviceName AS serviceName
 `;
 
 export type BridgeNeighborRow = {
@@ -110,6 +112,7 @@ export type BridgeNeighborRow = {
   confidence: number;
   contractId: string;
   contractType: string;
+  serviceName?: string;
 };
 
 export interface RunGroupImpactDeps {
@@ -538,6 +541,9 @@ function rowToNeighbor(r: Record<string, unknown>): BridgeNeighborRow | null {
   const neighborRepo = String(r.neighborRepo ?? r[0] ?? '');
   const neighborUid = String(r.neighborUid ?? r[1] ?? '');
   if (!neighborRepo || !neighborUid) return null;
+  const rawServiceName =
+    r.serviceName !== undefined ? r.serviceName : r[7] !== undefined ? r[7] : '';
+  const serviceName = rawServiceName === null ? '' : String(rawServiceName);
   return {
     neighborRepo,
     neighborUid,
@@ -547,6 +553,7 @@ function rowToNeighbor(r: Record<string, unknown>): BridgeNeighborRow | null {
     confidence: Number(r.confidence ?? r[4] ?? 0),
     contractId: String(r.contractId ?? r[5] ?? ''),
     contractType: String(r.contractType ?? r[6] ?? 'custom'),
+    ...(serviceName ? { serviceName } : {}),
   };
 }
 
@@ -853,6 +860,7 @@ export async function runGroupImpact(
             type: n.contractType as ContractType,
             match_type: 'manifest',
             confidence: n.confidence,
+            ...(n.serviceName ? { serviceName: n.serviceName } : {}),
           },
           by_depth: {},
           affected_processes: [],
@@ -895,6 +903,7 @@ export async function runGroupImpact(
           type: n.contractType as ContractType,
           match_type: (n.matchType as MatchType) || 'exact',
           confidence: n.confidence,
+          ...(n.serviceName ? { serviceName: n.serviceName } : {}),
         },
         by_depth: ((fan as { byDepth?: unknown }).byDepth ?? {}) as Record<string, unknown[]>,
         affected_processes: extractProcessNames(fan),

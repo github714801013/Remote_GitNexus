@@ -1,4 +1,5 @@
 import type { StoredContract, CrossLink, MatchingConfig } from './types.js';
+import { normalizeServiceName } from './service-discovery.js';
 
 export interface MatchResult {
   matched: CrossLink[];
@@ -29,7 +30,26 @@ function isServiceWildcard(cid: string): boolean {
  * Both are configurable via matching.exclude_links_paths and
  * matching.exclude_links_param_only_paths in group.yaml.
  */
-function buildNoisyContractFilter(
+export const DEFAULT_NOISY_HTTP_PATHS = [
+  '/health',
+  '/healthz',
+  '/ping',
+  '/ready',
+  '/readiness',
+  '/liveness',
+  '/actuator/health',
+] as const;
+
+/** 自动全局组默认启用的噪声过滤；显式 group.yaml 可覆盖。 */
+export const AUTO_GROUP_MATCHING_DEFAULTS: Pick<
+  MatchingConfig,
+  'exclude_links_paths' | 'exclude_links_param_only_paths'
+> = {
+  exclude_links_paths: [...DEFAULT_NOISY_HTTP_PATHS],
+  exclude_links_param_only_paths: true,
+};
+
+export function buildNoisyContractFilter(
   matchingConfig?: MatchingConfig,
 ): (contractId: string) => boolean {
   const excludePaths = matchingConfig?.exclude_links_paths?.length
@@ -37,6 +57,11 @@ function buildNoisyContractFilter(
     : new Set<string>();
   const excludeParamOnly = matchingConfig?.exclude_links_param_only_paths === true;
 
+  const isParamOnly = (pathPart: string): boolean => {
+    if (!excludeParamOnly) return false;
+    const segments = pathPart.split('/').filter(Boolean);
+    return segments.length > 0 && segments.every((s) => s === '{param}');
+  };
   return function isNoisyContract(contractId: string): boolean {
     if (contractId.startsWith('graphql::')) {
       const parts = contractId.split('::');
@@ -48,13 +73,63 @@ function buildNoisyContractFilter(
     const parts = contractId.split('::');
     if (parts.length < 3) return false;
     const pathPart = parts.slice(2).join('::').replace(/\/+$/, '');
-    if (excludePaths.has(pathPart)) return true;
-    if (excludeParamOnly) {
-      const segments = pathPart.split('/').filter(Boolean);
-      if (segments.length > 0 && segments.every((s) => s === '{param}')) return true;
+    return excludePaths.has(pathPart) || isParamOnly(pathPart);
+  };
+}
+
+function normalizeRepoFilterPath(repo: string): string {
+  return repo
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+}
+
+function contractServiceName(contract: StoredContract): string | undefined {
+  return normalizeServiceName(contract.meta?.serviceName);
+}
+
+function buildContractExclusionFilter(
+  matchingConfig?: MatchingConfig,
+): (contract: StoredContract) => boolean {
+  const isNoisy = buildNoisyContractFilter(matchingConfig);
+  const minConfidence = matchingConfig?.min_confidence ?? 0;
+  const excludedServices = new Set(
+    (matchingConfig?.exclude_services ?? [])
+      .map((name) => normalizeServiceName(name))
+      .filter((name): name is string => name !== undefined),
+  );
+  const excludedRepos = new Set(
+    (matchingConfig?.exclude_repos ?? [])
+      .map(normalizeRepoFilterPath)
+      .filter((repo) => repo.length > 0),
+  );
+  return (contract: StoredContract): boolean => {
+    if (isNoisy(contract.contractId)) return true;
+    if (minConfidence > 0 && contract.confidence < minConfidence) return true;
+    if (excludedServices.size > 0) {
+      const serviceName = contractServiceName(contract);
+      if (serviceName && excludedServices.has(serviceName)) return true;
+    }
+    if (excludedRepos.size > 0) {
+      const repo = normalizeRepoFilterPath(contract.repo);
+      if (excludedRepos.has(repo)) return true;
     }
     return false;
   };
+}
+
+function servicesCompatible(consumer: StoredContract, provider: StoredContract): boolean {
+  const cs = contractServiceName(consumer);
+  const ps = contractServiceName(provider);
+  return !(cs && ps && cs !== ps);
+}
+
+function linkServiceName(
+  consumer: StoredContract,
+  provider: StoredContract,
+): string | undefined {
+  return contractServiceName(consumer) ?? contractServiceName(provider);
 }
 
 export function normalizeContractId(id: string): string {
@@ -212,8 +287,8 @@ export function buildProviderIndex(
   contracts: StoredContract[],
   matchingConfig?: MatchingConfig,
 ): Map<string, StoredContract[]> {
-  const isNoisy = buildNoisyContractFilter(matchingConfig);
-  const providers = contracts.filter((c) => c.role === 'provider' && !isNoisy(c.contractId));
+  const isExcluded = buildContractExclusionFilter(matchingConfig);
+  const providers = contracts.filter((c) => c.role === 'provider' && !isExcluded(c));
   const index = new Map<string, StoredContract[]>();
   for (const p of providers) {
     const key = normalizeContractId(p.contractId);
@@ -229,12 +304,12 @@ export function runExactMatch(
   providerIndex?: Map<string, StoredContract[]>,
   matchingConfig?: MatchingConfig,
 ): MatchResult {
-  const isNoisy = buildNoisyContractFilter(matchingConfig);
+  const isExcluded = buildContractExclusionFilter(matchingConfig);
   const index = providerIndex ?? buildProviderIndex(contracts, matchingConfig);
 
   // Skip service wildcard consumers — they go to wildcard pass only
   const consumers = contracts.filter(
-    (c) => c.role === 'consumer' && !isServiceWildcard(c.contractId) && !isNoisy(c.contractId),
+    (c) => c.role === 'consumer' && !isServiceWildcard(c.contractId) && !isExcluded(c),
   );
 
   const matched: CrossLink[] = [];
@@ -250,13 +325,16 @@ export function runExactMatch(
 
     const allMatchingProviders = matchingKeys.flatMap((k) => index.get(k) || []);
     for (const provider of allMatchingProviders) {
+      if (isExcluded(provider)) continue;
       if (!isAllowedProvider(consumer, provider)) continue;
       if (provider.repo === consumer.repo) {
         if (!provider.service || !consumer.service || provider.service === consumer.service) {
           continue;
         }
       }
+      if (!servicesCompatible(consumer, provider)) continue;
 
+      const serviceName = linkServiceName(consumer, provider);
       matched.push({
         from: {
           repo: consumer.repo,
@@ -274,6 +352,7 @@ export function runExactMatch(
         contractId: consumer.contractId,
         matchType: 'exact',
         confidence: 1.0,
+        ...(serviceName ? { serviceName } : {}),
       });
 
       matchedConsumers.add(consumer);
@@ -284,13 +363,15 @@ export function runExactMatch(
   // normalUnmatched: contracts that weren't matched in exact pass
   const normalUnmatched = contracts.filter((c) => {
     if (isServiceWildcard(c.contractId)) return false; // excluded from exact, handled separately
-    if (isNoisy(c.contractId)) return false; // excluded from matching — don't surface as unmatched
+    if (isExcluded(c)) return false; // excluded from matching — don't surface as unmatched
     if (c.role !== 'provider') return !matchedConsumers.has(c);
     return !matchedProviderIds.has(`${c.repo}::${c.contractId}`);
   });
 
   // Re-add service wildcard contracts — they were never in exact matching
-  const serviceWildcards = contracts.filter((c) => isServiceWildcard(c.contractId));
+  const serviceWildcards = contracts.filter(
+    (c) => isServiceWildcard(c.contractId) && !isExcluded(c),
+  );
   const unmatched = [...normalUnmatched, ...serviceWildcards];
 
   return { matched, unmatched };
@@ -299,9 +380,12 @@ export function runExactMatch(
 export function runWildcardMatch(
   unmatched: StoredContract[],
   providerIndex: Map<string, StoredContract[]>,
+  matchingConfig?: MatchingConfig,
 ): WildcardMatchResult {
+  const isExcluded = buildContractExclusionFilter(matchingConfig);
   const wildcardConsumers = unmatched.filter(
-    (c) => c.role === 'consumer' && isServiceWildcard(c.contractId),
+    (c) =>
+      c.role === 'consumer' && isServiceWildcard(c.contractId) && !isExcluded(c),
   );
   const matched: CrossLink[] = [];
   const matchedConsumers = new Set<StoredContract>();
@@ -336,7 +420,9 @@ export function runWildcardMatch(
 
       // Filtered before the thrift ambiguity check below: a same-named
       // service in a repo the link does not point to is not a rival.
-      const allowed = providers.filter((p) => isAllowedProvider(consumer, p));
+      const allowed = providers.filter(
+        (p) => !isExcluded(p) && isAllowedProvider(consumer, p),
+      );
       if (allowed.length === 0) continue;
 
       matchedProviderServices.add(providerFqService);
@@ -354,7 +440,9 @@ export function runWildcardMatch(
           continue;
         }
       }
+      if (!servicesCompatible(consumer, provider)) continue;
 
+      const serviceName = linkServiceName(consumer, provider);
       matched.push({
         from: {
           repo: consumer.repo,
@@ -372,12 +460,14 @@ export function runWildcardMatch(
         contractId: consumer.contractId, // consumer's wildcard ID
         matchType: 'wildcard',
         confidence: Math.min(provider.confidence, consumer.confidence),
+        ...(serviceName ? { serviceName } : {}),
       });
       matchedConsumers.add(consumer);
     }
   }
 
   const remaining = unmatched.filter((c) => {
+    if (isExcluded(c)) return false;
     if (c.role !== 'consumer' || !isServiceWildcard(c.contractId)) return true;
     return !matchedConsumers.has(c);
   });

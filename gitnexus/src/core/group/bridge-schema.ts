@@ -21,7 +21,7 @@
  *      separate `bridge-migrations.ts` module rather than bloating this
  *      file — keep schema and migration concerns separate.
  */
-export const BRIDGE_SCHEMA_VERSION = 1;
+export const BRIDGE_SCHEMA_VERSION = 2;
 
 export const CONTRACT_SCHEMA = `
 CREATE NODE TABLE Contract (
@@ -54,7 +54,8 @@ CREATE REL TABLE ContractLink (
   confidence DOUBLE,
   contractId STRING,
   fromRepo STRING,
-  toRepo STRING
+  toRepo STRING,
+  serviceName STRING DEFAULT ''
 )`;
 
 export const BRIDGE_SCHEMA_QUERIES = [CONTRACT_SCHEMA, REPO_SNAPSHOT_SCHEMA, CONTRACT_LINK_SCHEMA];

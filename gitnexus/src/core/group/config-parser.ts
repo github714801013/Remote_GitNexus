@@ -42,7 +42,16 @@ const DEFAULT_DETECT = {
 const DEFAULT_MATCHING = {
   exclude_links_paths: [] as string[],
   exclude_links_param_only_paths: false,
+  min_confidence: 0,
+  exclude_services: [] as string[],
+  exclude_repos: [] as string[],
 };
+
+function validateStringList(value: unknown, field: string): void {
+  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string' || !item.trim())) {
+    throw new Error(`matching.${field} must be an array of non-empty strings`);
+  }
+}
 
 export function parseGroupConfig(yamlContent: string): GroupConfig {
   const raw = yaml.load(yamlContent, { schema: yaml.JSON_SCHEMA }) as Record<string, unknown>;
@@ -118,7 +127,26 @@ export function parseGroupConfig(yamlContent: string): GroupConfig {
     }
   }
   const detect = { ...DEFAULT_DETECT, ...((rawDetect as object) || {}) };
-  const matching = { ...DEFAULT_MATCHING, ...((raw.matching as object) || {}) };
+  if (
+    raw.matching !== undefined &&
+    (!raw.matching || typeof raw.matching !== 'object' || Array.isArray(raw.matching))
+  ) {
+    throw new Error('matching must be a mapping');
+  }
+  const rawMatching = (raw.matching as Record<string, unknown>) || {};
+  if (rawMatching.min_confidence !== undefined) {
+    const value = rawMatching.min_confidence;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+      throw new Error('matching.min_confidence must be a number between 0 and 1');
+    }
+  }
+  if (rawMatching.exclude_services !== undefined) {
+    validateStringList(rawMatching.exclude_services, 'exclude_services');
+  }
+  if (rawMatching.exclude_repos !== undefined) {
+    validateStringList(rawMatching.exclude_repos, 'exclude_repos');
+  }
+  const matching = { ...DEFAULT_MATCHING, ...rawMatching };
   const packages = (raw.packages as Record<string, Record<string, string>>) || {};
 
   return {

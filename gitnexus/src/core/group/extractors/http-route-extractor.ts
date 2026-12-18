@@ -5,6 +5,12 @@ import Parser from 'tree-sitter';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
+import { detectServiceBoundaries } from '../service-boundary-detector.js';
+import {
+  extractSpringApplicationNames,
+  normalizeServiceName,
+  resolveProviderServiceName,
+} from '../service-discovery.js';
 import { readSafe } from './fs-utils.js';
 import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
@@ -1011,7 +1017,31 @@ export class HttpRouteExtractor implements ContractExtractor {
       await this.extractConsumersSourceScan(scanFiles, getDetections, resolveDetectionSymbol),
     );
 
-    return [...providers, ...consumers];
+    const springApplicationNames = extractSpringApplicationNames(repoPath);
+    const serviceBoundaries = await detectServiceBoundaries(repoPath);
+    const handlePath = (_repo.path || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const repoName = path.posix.basename(handlePath) || path.basename(repoPath);
+    const providerWithServices = providers.map((contract) => {
+      const resolution = resolveProviderServiceName(
+        contract.symbolRef.filePath,
+        repoName,
+        springApplicationNames,
+        serviceBoundaries,
+      );
+      if (!resolution.serviceName) return contract;
+      return {
+        ...contract,
+        meta: {
+          ...contract.meta,
+          serviceName: resolution.serviceName,
+          ...(resolution.serviceNameSource
+            ? { serviceNameSource: resolution.serviceNameSource }
+            : {}),
+        },
+      };
+    });
+
+    return [...providerWithServices, ...consumers];
   }
 
   private async scanFiles(repoPath: string): Promise<string[]> {
@@ -1288,6 +1318,7 @@ export class HttpRouteExtractor implements ContractExtractor {
         const { method } = request;
         const resolved = await resolveFetchOwner(request, filePath, fileSymbols, resolveSymbol);
         const symbolName = resolved?.name ?? 'fetch';
+        const serviceName = normalizeServiceName(request.detection?.serviceName);
         out.push({
           contractId: contractIdFor(method, pathNorm),
           type: 'http',
@@ -1301,6 +1332,7 @@ export class HttpRouteExtractor implements ContractExtractor {
             path: pathNorm,
             extractionStrategy: 'graph_assisted',
             fetchReason: reason,
+            ...(serviceName ? { serviceName, serviceNameSource: 'feign' } : {}),
           },
         });
       });
@@ -1332,6 +1364,7 @@ export class HttpRouteExtractor implements ContractExtractor {
         // contract carries a real symbolUid (was always '' — the gap that left
         // cross-repo trace/impact unable to traverse HTTP links).
         const resolved = await resolveSymbol(filePath, d);
+        const serviceName = normalizeServiceName(d.serviceName);
         out.push({
           contractId: contractIdFor(d.method, pathNorm),
           type: 'http',
@@ -1345,6 +1378,7 @@ export class HttpRouteExtractor implements ContractExtractor {
             path: pathNorm,
             extractionStrategy: resolved ? 'source_scan_resolved' : 'source_scan',
             framework: d.framework,
+            ...(serviceName ? { serviceName, serviceNameSource: 'feign' } : {}),
           },
         });
       }

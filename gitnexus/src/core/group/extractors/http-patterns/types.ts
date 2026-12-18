@@ -76,6 +76,8 @@ export interface HttpDetection {
   unresolvedHandler?: boolean;
   /** Confidence in (0, 1]. Source-scan plugins typically use 0.7–0.8. */
   confidence: number;
+  /** Feign 等客户端声明的目标服务名（原始值，写入契约前统一规范化）。 */
+  serviceName?: string;
 }
 
 export interface HttpScanInput {

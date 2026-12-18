@@ -34,7 +34,9 @@
           "path": "/api/v2/users",
           "pathSegments": ["api", "v2", "users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       },
       {
@@ -53,7 +55,9 @@
           "path": "/api/v2/users",
           "pathSegments": ["api", "v2", "users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       },
       {
@@ -72,7 +76,9 @@
           "path": "/api/v2/users/{param}",
           "pathSegments": ["api", "v2", "users", "{param}"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -97,7 +103,9 @@
           "path": "/api/v3/users",
           "pathSegments": ["api", "v3", "users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -122,7 +130,9 @@
           "path": "/orders/list",
           "pathSegments": ["orders", "list"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -147,7 +157,9 @@
           "path": "/users",
           "pathSegments": ["users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -172,7 +184,9 @@
           "path": "/users",
           "pathSegments": ["users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -197,7 +211,9 @@
           "path": "/users",
           "pathSegments": ["users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -222,7 +238,9 @@
           "path": "/api/users",
           "pathSegments": ["api", "users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -247,7 +265,9 @@
           "path": "/api/users",
           "pathSegments": ["api", "users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -272,7 +292,9 @@
           "path": "/",
           "pathSegments": [],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -297,7 +319,9 @@
           "path": "/users",
           "pathSegments": ["users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -322,7 +346,9 @@
           "path": "/api/users",
           "pathSegments": ["api", "users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -352,7 +378,9 @@
           "path": "/status",
           "pathSegments": ["status"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -377,7 +405,9 @@
           "path": "/api/users",
           "pathSegments": ["api", "users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -402,7 +432,9 @@
           "path": "/open/ai/query",
           "pathSegments": ["open", "ai", "query"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -427,7 +459,9 @@
           "path": "/open/open/ai/query",
           "pathSegments": ["open", "open", "ai", "query"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -452,7 +486,9 @@
           "path": "/users/users/{param}",
           "pathSegments": ["users", "users", "{param}"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -482,7 +518,9 @@
           "path": "/api/users",
           "pathSegments": ["api", "users"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -507,7 +545,9 @@
           "path": "/v2/items",
           "pathSegments": ["v2", "items"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       },
       {
@@ -525,7 +565,9 @@
           "method": "GET",
           "path": "/api/orders/{param}",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "ORDER-SERVICE",
+          "serviceNameSource": "feign"
         }
       }
     ]
@@ -1195,7 +1237,9 @@
           "path": "/api/products/{param}",
           "pathSegments": ["api", "products", "{param}"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       },
       {
@@ -1213,7 +1257,9 @@
           "method": "POST",
           "path": "/orders/search",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "ORDERS",
+          "serviceNameSource": "feign"
         }
       }
     ]
@@ -1237,7 +1283,9 @@
           "method": "GET",
           "path": "/api/orders/{param}",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "ORDER-SERVICE",
+          "serviceNameSource": "feign"
         }
       },
       {
@@ -1255,7 +1303,9 @@
           "method": "POST",
           "path": "/api/orders",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "ORDER-SERVICE",
+          "serviceNameSource": "feign"
         }
       }
     ]
@@ -1321,7 +1371,9 @@
           "method": "GET",
           "path": "/health",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "HEALTH-SERVICE",
+          "serviceNameSource": "feign"
         }
       }
     ]
@@ -1360,7 +1412,9 @@
           "method": "POST",
           "path": "/ai/summarize",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "AI-BACKEND",
+          "serviceNameSource": "feign"
         }
       },
       {
@@ -1378,7 +1432,9 @@
           "method": "GET",
           "path": "/ai/health",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "AI-BACKEND",
+          "serviceNameSource": "feign"
         }
       }
     ]
@@ -1402,7 +1458,9 @@
           "method": "GET",
           "path": "/api/orders/{param}",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "ORDER-SERVICE",
+          "serviceNameSource": "feign"
         }
       },
       {
@@ -1420,7 +1478,9 @@
           "method": "DELETE",
           "path": "/api/orders/{param}",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "ORDER-SERVICE",
+          "serviceNameSource": "feign"
         }
       }
     ]
@@ -1444,7 +1504,9 @@
           "method": "GET",
           "path": "/search",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "SEARCH-SERVICE",
+          "serviceNameSource": "feign"
         }
       }
     ]
@@ -1510,7 +1572,9 @@
           "method": "GET",
           "path": "/api/spring-style",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "MIXED-SERVICE",
+          "serviceNameSource": "feign"
         }
       },
       {
@@ -1528,7 +1592,9 @@
           "method": "GET",
           "path": "/api/native-style",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "MIXED-SERVICE",
+          "serviceNameSource": "feign"
         }
       }
     ]
@@ -1552,7 +1618,9 @@
           "method": "POST",
           "path": "/create",
           "extractionStrategy": "source_scan",
-          "framework": "openfeign"
+          "framework": "openfeign",
+          "serviceName": "NAMED-ARG-SERVICE",
+          "serviceNameSource": "feign"
         }
       }
     ]
@@ -1597,7 +1665,9 @@
           "path": "/warehouses/{param}/stock",
           "pathSegments": ["warehouses", "{param}", "stock"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
@@ -2054,7 +2124,9 @@
           "path": "/base/one/primary",
           "pathSegments": ["base", "one", "primary"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       },
       {
@@ -2073,7 +2145,9 @@
           "path": "/base/two/primary",
           "pathSegments": ["base", "two", "primary"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       },
       {
@@ -2092,7 +2166,9 @@
           "path": "/base/one/alias",
           "pathSegments": ["base", "one", "alias"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       },
       {
@@ -2111,7 +2187,9 @@
           "path": "/base/two/alias",
           "pathSegments": ["base", "two", "alias"],
           "extractionStrategy": "source_scan",
-          "framework": "spring"
+          "framework": "spring",
+          "serviceName": "BACKEND",
+          "serviceNameSource": "repo"
         }
       }
     ]
