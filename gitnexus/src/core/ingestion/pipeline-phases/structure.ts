@@ -11,6 +11,8 @@
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { getPhaseOutput } from './types.js';
 import { processStructure } from '../structure-processor.js';
+import { collectFileCommitTimes } from '../git-file-time.js';
+import { logger } from '../../logger.js';
 import type { ScanOutput } from './scan.js';
 import type { SupportedLanguages } from 'gitnexus-shared';
 
@@ -49,7 +51,17 @@ export const structurePhase: PipelinePhase<StructureOutput> = {
       stats: { filesProcessed: 0, totalFiles, nodesCreated: ctx.graph.nodeCount },
     });
 
-    processStructure(ctx.graph, allPaths);
+    let fileTimes: ReadonlyMap<string, number> | undefined;
+    try {
+      fileTimes = await collectFileCommitTimes(ctx.repoPath, allPaths);
+    } catch (err) {
+      // 时间采集失败不能阻断索引；缺失时间按中性处理
+      logger.debug(
+        { err: err instanceof Error ? err.message : String(err) },
+        'GitNexus: skip file commit time collection',
+      );
+    }
+    processStructure(ctx.graph, allPaths, fileTimes);
 
     ctx.onProgress({
       phase: 'structure',

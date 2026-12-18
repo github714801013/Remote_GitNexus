@@ -92,4 +92,51 @@ describe('processStructure', () => {
     expect(graph.getNode('Folder:src')).toBeDefined();
     expect(graph.getNode('File:src/index.ts')).toBeDefined();
   });
+
+  it('attach lastCommitAt only to File nodes with valid timestamps', () => {
+    const graph = createKnowledgeGraph();
+    const fileTimes = new Map<string, number>([
+      ['src/valid.ts', 1_700_000_000_000],
+      ['src/zero.ts', 0],
+      ['src/negative.ts', -1],
+      ['src/nan.ts', Number.NaN],
+      ['src/infinite.ts', Number.POSITIVE_INFINITY],
+    ]);
+    processStructure(
+      graph,
+      [
+        'src/valid.ts',
+        'src/zero.ts',
+        'src/negative.ts',
+        'src/nan.ts',
+        'src/infinite.ts',
+        'src/missing.ts',
+      ],
+      fileTimes,
+    );
+
+    expect(graph.getNode('File:src/valid.ts')!.properties).toMatchObject({
+      name: 'valid.ts',
+      filePath: 'src/valid.ts',
+      lastCommitAt: 1_700_000_000_000,
+    });
+    for (const invalid of ['zero.ts', 'negative.ts', 'nan.ts', 'infinite.ts', 'missing.ts']) {
+      expect(graph.getNode(`File:src/${invalid}`)!.properties).not.toHaveProperty('lastCommitAt');
+    }
+    const folder = graph.getNode('Folder:src')!;
+    expect(folder.properties).not.toHaveProperty('lastCommitAt');
+  });
+
+  it('keeps existing File/Folder behavior without fileTimes', () => {
+    const graph = createKnowledgeGraph();
+    processStructure(graph, ['src/index.ts']);
+    expect(graph.getNode('File:src/index.ts')!.properties).toEqual({
+      name: 'index.ts',
+      filePath: 'src/index.ts',
+    });
+    expect(graph.getNode('Folder:src')!.properties).toEqual({
+      name: 'src',
+      filePath: 'src',
+    });
+  });
 });
