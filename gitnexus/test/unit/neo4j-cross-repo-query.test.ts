@@ -152,10 +152,11 @@ describe('Neo4j cross-repo vector discovery', () => {
       ],
       ftsUsed: true,
     });
-    expect(executeReadCypher).toHaveBeenCalledWith(expect.stringContaining('file_fts'), {
+    expect(executeReadCypher).toHaveBeenCalledTimes(1);
+    expect(executeReadCypher).toHaveBeenCalledWith(expect.stringContaining("'file_fts'"), {
       repoId: 'Repo A',
       query: 'handler',
-      limit: 10,
+      perIndexLimit: 200,
     });
     expect(executeQuery).not.toHaveBeenCalled();
     expect(executeParameterized).not.toHaveBeenCalled();

@@ -146,6 +146,7 @@ import { PhaseTimer } from '../../core/search/phase-timer.js';
 import {
   ftsDegradedWarning,
   ftsQueryFailedWarning,
+  redactPaths,
 } from '../../core/search/fts-indexes.js';
 import { getFtsDisabledReason, type FtsDisabledReason } from '../../core/search/fts-policy.js';
 import { loadZoektConfig, ZoektClient } from '../../core/search/zoekt-client.js';
@@ -970,6 +971,12 @@ function isBenignMissingTableError(err: unknown): boolean {
   // found`, which this helper would then silently demote to `debug` (#2283).
   return /does not exist|no such (table|label|rel)|unknown (table|label)|(table|label|rel|column|property)[^\n]*\bnot (defined|found)\b/i.test(
     msg,
+  );
+}
+
+function isNeo4jMissingFulltextIndexError(message: string): boolean {
+  return /no such fulltext (?:schema )?index|fulltext index .* (?:does not exist|not found)/i.test(
+    message,
   );
 }
 
@@ -5921,14 +5928,37 @@ export class LocalBackend {
 
     const { isNeo4jBackendEnabled } = await import('../../core/neo4j/config.js');
     if (isNeo4jBackendEnabled()) {
+      const mapRows = (rows: any[]) =>
+        rows.map((row) => ({
+          nodeId: row.id,
+          name: row.name,
+          type: row.type,
+          filePath: row.filePath,
+          startLine: row.startLine,
+          endLine: row.endLine,
+          bm25Score: row.score,
+        }));
+      try {
+        const { bm25SearchNeo4j } = await import('../../core/neo4j/search-adapter.js');
+        const rows = await bm25SearchNeo4j(repo.name, query, limit);
+        return { results: mapRows(rows), ftsUsed: true };
+      } catch (batchErr: any) {
+        logger.warn(
+          { err: batchErr?.message, repo: repo.name },
+          'GitNexus: Neo4j batched BM25 search failed — falling back to per-index search',
+        );
+      }
+
       let ftsUsed = false;
       const results: any[] = [];
       const failures: string[] = [];
+      const missingIndexes: string[] = [];
+      const nonBenignErrors: string[] = [];
       try {
         const { executeReadCypher } = await import('../../core/neo4j/read-adapter.js');
         const { escapeNeo4jFulltextQuery } = await import('../../core/neo4j/fulltext-query.js');
         const fulltextQuery = escapeNeo4jFulltextQuery(query);
-        for (const { indexName } of FTS_INDEXES) {
+        for (const { table, indexName } of FTS_INDEXES) {
           try {
             const rows = await executeReadCypher(
               `
@@ -5946,24 +5976,25 @@ export class LocalBackend {
               { repoId: repo.name, query: fulltextQuery, limit },
             );
             ftsUsed = true;
-            for (const row of rows) {
-              results.push({
-                nodeId: row.id,
-                name: row.name,
-                type: row.type,
-                filePath: row.filePath,
-                startLine: row.startLine,
-                endLine: row.endLine,
-                bm25Score: row.score,
-              });
-            }
+            results.push(...mapRows(rows));
           } catch (err: any) {
-            failures.push(`${indexName}: ${err?.message ?? String(err)}`);
+            const message = err?.message ?? String(err);
+            failures.push(`${indexName}: ${message}`);
+            if (isNeo4jMissingFulltextIndexError(message)) {
+              missingIndexes.push(`${table}.${indexName}`);
+            } else {
+              nonBenignErrors.push(`${indexName}: ${redactPaths(message)}`);
+            }
           }
         }
         if (ftsUsed) {
           results.sort((a, b) => (b.bm25Score ?? 0) - (a.bm25Score ?? 0));
-          return { results: results.slice(0, limit), ftsUsed: true };
+          return {
+            results: results.slice(0, limit),
+            ftsUsed: true,
+            ...(nonBenignErrors.length > 0 && { nonBenignErrors }),
+            ...(missingIndexes.length > 0 && { missingIndexes }),
+          };
         }
         throw new Error(failures.join('; ') || 'No Neo4j fulltext indexes were queried');
       } catch (err: any) {
@@ -5971,7 +6002,12 @@ export class LocalBackend {
           { err: err?.message },
           'GitNexus: Neo4j file FTS search failed — falling back to semantic-only',
         );
-        return { results: [], ftsUsed: false };
+        return {
+          results: [],
+          ftsUsed: false,
+          ...(nonBenignErrors.length > 0 && { nonBenignErrors }),
+          ...(missingIndexes.length > 0 && { missingIndexes }),
+        };
       }
     }
     if (disabledReason) return { results: [], ftsUsed: false };
