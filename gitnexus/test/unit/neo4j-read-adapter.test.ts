@@ -60,6 +60,50 @@ describe('Neo4j read adapter', () => {
     expect(rows).toEqual([{ id: 'File:a', filePath: 'src/a.ts', score: 1.2 }]);
   });
 
+  it('allows multiple Neo4j fulltext index read procedures in one union query', async () => {
+    txRun.mockResolvedValueOnce({
+      records: [record({ id: 'Function:a', score: 1.5 })],
+    });
+    const { executeReadCypher } = await import('../../src/core/neo4j/read-adapter.js');
+
+    const rows = await executeReadCypher(
+      "CALL db.index.fulltext.queryNodes('file_fts', $query, {limit: $perIndexLimit}) YIELD node, score WHERE node.repoId = $repoId RETURN node.id AS id, score AS score" +
+        " UNION ALL " +
+        "CALL db.index.fulltext.queryNodes('function_fts', $query, {limit: $perIndexLimit}) YIELD node, score WHERE node.repoId = $repoId RETURN node.id AS id, score AS score",
+      { repoId: 'repo-a', query: 'handler', perIndexLimit: 200 },
+    );
+
+    expect(txRun).toHaveBeenCalledTimes(1);
+    expect(txRun).toHaveBeenCalledWith(expect.stringContaining("'function_fts'"), {
+      repoId: 'repo-a',
+      query: 'handler',
+      perIndexLimit: 200,
+    });
+    expect(rows).toEqual([{ id: 'Function:a', score: 1.5 }]);
+  });
+
+  it('still rejects writes combined with fulltext reads', async () => {
+    const { executeReadCypher } = await import('../../src/core/neo4j/read-adapter.js');
+
+    await expect(
+      executeReadCypher(
+        "CALL db.index.fulltext.queryNodes('file_fts', $query) YIELD node, score SET node.flag = true RETURN node",
+      ),
+    ).rejects.toThrow('Write operations are not allowed in Neo4j read queries.');
+    expect(txRun).not.toHaveBeenCalled();
+  });
+
+  it('still rejects other db.index procedures', async () => {
+    const { executeReadCypher } = await import('../../src/core/neo4j/read-adapter.js');
+
+    await expect(
+      executeReadCypher(
+        "CALL db.index.vector.queryNodes('code_embedding_idx', 10, $vector) YIELD node, score RETURN node",
+      ),
+    ).rejects.toThrow('Write operations are not allowed in Neo4j read queries.');
+    expect(txRun).not.toHaveBeenCalled();
+  });
+
   it('finds symbol context by repoId and target', async () => {
     txRun.mockResolvedValueOnce({ records: [record({ id: 'Function:a', name: 'a' })] });
     const { findSymbolContext } = await import('../../src/core/neo4j/read-adapter.js');
