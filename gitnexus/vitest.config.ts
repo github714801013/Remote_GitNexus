@@ -107,6 +107,8 @@ const LBUG_DB_TESTS = [
   // ticket 04：真实写入并以子进程只读打开 bridge.lbug（原生 @ladybugdb/core），
   // 与其余 bridge 用例一样需要串行并避免与其他原生 DB 用例并行。
   'test/integration/group/group-service-discovery.test.ts',
+  // ticket 05：真实写入 bridge.lbug（原生 @ladybugdb/core），与其余原生 DB 用例串行。
+  'test/integration/group/group-auto-discovery.test.ts',
   'test/integration/fts-stemmer-sweep.test.ts',
   'test/integration/lbug-multiwriter-deadlock.test.ts',
   'test/integration/extension-binary-real.test.ts',
