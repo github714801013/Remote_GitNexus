@@ -1,4 +1,7 @@
+import neo4j from 'neo4j-driver';
 import { FTS_INDEXES } from '../search/fts-schema.js';
+import { withNeo4jSession } from './driver.js';
+import type { Neo4jSemanticSearchResult } from './embedding-adapter.js';
 import { escapeNeo4jFulltextQuery } from './fulltext-query.js';
 import { executeReadCypher } from './read-adapter.js';
 
@@ -54,4 +57,99 @@ export const bm25SearchNeo4j = async (
     }))
     .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
     .slice(0, boundedLimit);
+};
+
+const MIN_VECTOR_WINDOW = 200;
+const VECTOR_WINDOW_MULTIPLIER = 20;
+const EXTRA_VECTOR_WINDOWS = [1000, 2500, 5000] as const;
+const MIN_VECTOR_SCORE = 0.1;
+
+const VECTOR_SEARCH_CYPHER = `
+CALL db.index.vector.queryNodes('code_embedding_idx', $fetchLimit, $queryVector)
+YIELD node, score
+WHERE node.repoId = $repoId AND score >= $minScore
+MATCH (node)-[:EMBEDS]->(symbol)
+RETURN node.repoId AS repoId,
+       node.nodeId AS nodeId,
+       symbol.name AS name,
+       labels(symbol)[0] AS type,
+       symbol.filePath AS filePath,
+       node.chunkIndex AS chunkIndex,
+       node.startLine AS startLine,
+       node.endLine AS endLine,
+       score
+ORDER BY score DESC
+LIMIT $limit
+`.trim();
+
+const recordGet = (record: any, key: string): any => {
+  return typeof record?.get === 'function' ? record.get(key) : record?.[key];
+};
+
+const toNumber = (value: any, fallback = 0): number => {
+  if (typeof value?.toNumber === 'function') return value.toNumber();
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+// 窗口逐级递增；当 limit*20 超过 1000/2500/5000 时跳过更小窗口，避免回头查询或重复。
+const buildVectorWindows = (boundedLimit: number): number[] => {
+  const candidates = [
+    Math.max(MIN_VECTOR_WINDOW, boundedLimit * VECTOR_WINDOW_MULTIPLIER),
+    ...EXTRA_VECTOR_WINDOWS,
+  ];
+  const windows: number[] = [];
+  for (const candidate of candidates) {
+    if (windows.length === 0 || candidate > windows[windows.length - 1]) {
+      windows.push(candidate);
+    }
+  }
+  return windows;
+};
+
+const mapVectorRecord = (record: any): Neo4jSemanticSearchResult => {
+  const score = toNumber(recordGet(record, 'score'));
+  return {
+    repoId: String(recordGet(record, 'repoId') ?? ''),
+    nodeId: String(recordGet(record, 'nodeId') ?? ''),
+    name: String(recordGet(record, 'name') ?? ''),
+    type: String(recordGet(record, 'type') ?? ''),
+    filePath: String(recordGet(record, 'filePath') ?? ''),
+    chunkIndex: toNumber(recordGet(record, 'chunkIndex')),
+    startLine: toNumber(recordGet(record, 'startLine')),
+    endLine: toNumber(recordGet(record, 'endLine')),
+    score,
+    distance: 1 - score,
+  };
+};
+
+export const semanticSearchNeo4jAdaptive = async (
+  repoId: string,
+  queryVector: number[],
+  limit: number,
+): Promise<Neo4jSemanticSearchResult[]> => {
+  const boundedLimit = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 0;
+  if (boundedLimit <= 0) return [];
+
+  const windows = buildVectorWindows(boundedLimit);
+  return await withNeo4jSession(async (session) =>
+    session.executeRead(async (tx) => {
+      let results: Neo4jSemanticSearchResult[] = [];
+      for (const fetchLimit of windows) {
+        const result = await tx.run(VECTOR_SEARCH_CYPHER, {
+          repoId,
+          queryVector,
+          fetchLimit: neo4j.int(fetchLimit),
+          limit: neo4j.int(boundedLimit),
+          minScore: MIN_VECTOR_SCORE,
+        });
+        results = (result.records ?? [])
+          .map(mapVectorRecord)
+          .filter((row) => row.repoId === repoId)
+          .slice(0, boundedLimit);
+        if (results.length >= boundedLimit) break;
+      }
+      return results;
+    }),
+  );
 };

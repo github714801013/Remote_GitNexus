@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import * as zoektClient from '../../src/core/search/zoekt-client.js';
-import { semanticSearch, semanticSearchMany } from '../../src/core/neo4j/embedding-adapter.js';
+import { semanticSearchNeo4jAdaptive } from '../../src/core/neo4j/search-adapter.js';
 import { embedQuery } from '../../src/mcp/core/embedder.js';
 import { executeParameterized, executeQuery, initLbug } from '../../src/core/lbug/pool-adapter.js';
 import { executeReadCypher } from '../../src/core/neo4j/read-adapter.js';
@@ -20,37 +20,23 @@ vi.mock('../../src/core/neo4j/config.js', () => ({
   isNeo4jBackendEnabled: vi.fn(() => true),
 }));
 
-vi.mock('../../src/core/neo4j/embedding-adapter.js', () => ({
-  semanticSearch: vi.fn(async () => [
-    {
-      repoId: 'Repo A',
-      nodeId: 'Function:a',
-      name: 'handlerA',
-      type: 'Function',
-      filePath: 'src/a.ts',
-      startLine: 1,
-      endLine: 5,
-    },
-  ]),
-  semanticSearchMany: vi.fn(async () => [
-    {
-      repoId: 'Repo A',
-      nodeId: 'Function:a',
-      name: 'handlerA',
-      filePath: 'src/a.ts',
-      startLine: 1,
-      endLine: 5,
-    },
-    {
-      repoId: 'Repo B',
-      nodeId: 'Function:b',
-      name: 'handlerB',
-      filePath: 'src/b.ts',
-      startLine: 2,
-      endLine: 6,
-    },
-  ]),
-}));
+vi.mock('../../src/core/neo4j/search-adapter.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/core/neo4j/search-adapter.js')>();
+  return {
+    ...actual,
+    semanticSearchNeo4jAdaptive: vi.fn(async () => [
+      {
+        repoId: 'Repo A',
+        nodeId: 'Function:a',
+        name: 'handlerA',
+        type: 'Function',
+        filePath: 'src/a.ts',
+        startLine: 1,
+        endLine: 5,
+      },
+    ]),
+  };
+});
 
 vi.mock('../../src/mcp/core/embedder.js', () => ({
   embedQuery: vi.fn(async () => [0.1, 0.2]),
@@ -164,7 +150,7 @@ describe('Neo4j cross-repo vector discovery', () => {
 
   it('returns file_matches and path_diagnostics for path-like Neo4j query hits', async () => {
     const backend = new LocalBackend();
-    vi.mocked(semanticSearch).mockResolvedValueOnce([]);
+    vi.mocked(semanticSearchNeo4jAdaptive).mockResolvedValueOnce([]);
     vi.mocked(executeReadCypher).mockImplementation(async (query: string, params?: any) => {
       if (query.includes('db.index.fulltext.queryNodes')) {
         expect(params).toMatchObject({
@@ -221,7 +207,7 @@ describe('Neo4j cross-repo vector discovery', () => {
 
   it('falls back to Neo4j File path matching when file FTS is unavailable', async () => {
     const backend = new LocalBackend();
-    vi.mocked(semanticSearch).mockResolvedValueOnce([]);
+    vi.mocked(semanticSearchNeo4jAdaptive).mockResolvedValueOnce([]);
     vi.mocked(executeReadCypher).mockImplementation(async (query: string, params?: any) => {
       if (query.includes('db.index.fulltext.queryNodes')) {
         throw new Error('There is no such fulltext schema index: file_fts');
@@ -283,7 +269,7 @@ describe('Neo4j cross-repo vector discovery', () => {
 
   it('derives Neo4j repoId candidates for worktree repos', async () => {
     const backend = new LocalBackend();
-    vi.mocked(semanticSearch).mockResolvedValueOnce([]);
+    vi.mocked(semanticSearchNeo4jAdaptive).mockResolvedValueOnce([]);
     vi.mocked(executeReadCypher).mockImplementation(async (query: string, params?: any) => {
       if (query.includes('db.index.fulltext.queryNodes')) {
         throw new Error('There is no such fulltext schema index: file_fts');
@@ -607,5 +593,46 @@ describe('Neo4j cross-repo vector discovery', () => {
     );
     expect(routeDefinition?.handlerName).toBe('handler');
     expect(routeDefinition?.content).toBe('route preview');
+  });
+
+  it('Neo4j 模式下语义检索超时仍保留 timing 既有键并给出降级 warning', async () => {
+    const previousTimeout = process.env.GITNEXUS_QUERY_SEMANTIC_TIMEOUT_MS;
+    process.env.GITNEXUS_QUERY_SEMANTIC_TIMEOUT_MS = '1';
+    try {
+      const backend = new LocalBackend();
+      vi.mocked(semanticSearchNeo4jAdaptive).mockImplementationOnce(
+        () => new Promise(() => undefined),
+      );
+
+      const result = await (backend as any).query(
+        {
+          id: 'repo-a',
+          name: 'Repo A',
+          repoPath: '/repo/a',
+          storagePath: '/repo/a/.gitnexus',
+          lbugPath: '/repo/a/.gitnexus/lbug',
+          indexedAt: '2026-05-30',
+          lastCommit: 'a',
+        },
+        { query: 'handler', limit: 1 },
+      );
+
+      expect(result.timing).toEqual(
+        expect.objectContaining({
+          bm25: expect.any(Number),
+          vector: expect.any(Number),
+          merge: expect.any(Number),
+          wall: expect.any(Number),
+        }),
+      );
+      expect(result.warning).toMatch(/Semantic vector search timed out after 1ms/i);
+      expect(result.definitions).toEqual([]);
+    } finally {
+      if (previousTimeout === undefined) {
+        delete process.env.GITNEXUS_QUERY_SEMANTIC_TIMEOUT_MS;
+      } else {
+        process.env.GITNEXUS_QUERY_SEMANTIC_TIMEOUT_MS = previousTimeout;
+      }
+    }
   });
 });
