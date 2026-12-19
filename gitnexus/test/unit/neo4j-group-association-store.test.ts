@@ -4,11 +4,14 @@ import { EMBEDDING_TABLE_NAME, NODE_TABLES } from 'gitnexus-shared';
 
 const mocks = vi.hoisted(() => ({
   txRun: vi.fn(),
+  readTxRun: vi.fn(),
   executeWrite: vi.fn(),
+  executeRead: vi.fn(),
   withNeo4jSession: vi.fn(),
   executeReadCypher: vi.fn(),
 }));
-const { txRun, executeWrite, withNeo4jSession, executeReadCypher } = mocks;
+const { txRun, readTxRun, executeWrite, executeRead, withNeo4jSession, executeReadCypher } =
+  mocks;
 
 vi.mock('../../src/core/neo4j/driver.js', () => ({
   withNeo4jSession: mocks.withNeo4jSession,
@@ -37,14 +40,27 @@ import type { ContractRegistry, StoredContract } from '../../src/core/group/type
 import { bridgeProvenanceUnknown } from '../../src/core/group/cross-impact.js';
 import { crossRepoCompleteness } from '../../src/core/group/completeness.js';
 
+const toNeo4jResult = (rows: Array<Record<string, any>>): { records: any[] } => ({
+  records: rows.map((row) => ({
+    keys: Object.keys(row),
+    get: (key: string) => row[key],
+  })),
+});
+
 const installDefaultMocks = (): void => {
   vi.clearAllMocks();
   txRun.mockReset();
   txRun.mockImplementation(async () => ({ records: [] }));
+  readTxRun.mockReset();
+  readTxRun.mockImplementation(async () => toNeo4jResult([]));
   executeWrite.mockReset();
   executeWrite.mockImplementation(async (work: any) => work({ run: txRun }));
+  executeRead.mockReset();
+  executeRead.mockImplementation(async (work: any) => work({ run: readTxRun }));
   withNeo4jSession.mockReset();
-  withNeo4jSession.mockImplementation(async (work: any) => work({ executeWrite }));
+  withNeo4jSession.mockImplementation(async (work: any) =>
+    work({ executeWrite, executeRead }),
+  );
   executeReadCypher.mockReset();
   executeReadCypher.mockImplementation(async () => []);
 };
@@ -147,9 +163,10 @@ const makeRegistry = (): ContractRegistry => ({
 });
 
 const mockReadForRegistry = (registry: ContractRegistry): void => {
-  executeReadCypher.mockImplementation(async (cypher: string) => {
+  readTxRun.mockImplementation(async (cypher: string) => {
+    let rows: Array<Record<string, any>> = [];
     if (cypher.includes('MATCH (g:Group')) {
-      return [
+      rows = [
         {
           version: registry.version,
           generatedAt: registry.generatedAt,
@@ -160,9 +177,10 @@ const mockReadForRegistry = (registry: ContractRegistry): void => {
           suppressedMatchStages: registry.suppressedMatchStages ?? [],
         },
       ];
+      return toNeo4jResult(rows);
     }
     if (cypher.includes('MATCH (s:RepoSnapshot')) {
-      return Object.entries(registry.repoSnapshots)
+      rows = Object.entries(registry.repoSnapshots)
         .map(([repoPath, snapshot], ordinal) => ({
           repoPath,
           indexedAt: snapshot.indexedAt,
@@ -170,9 +188,10 @@ const mockReadForRegistry = (registry: ContractRegistry): void => {
           ordinal,
         }))
         .reverse();
+      return toNeo4jResult(rows);
     }
     if (cypher.includes('MATCH (s:Service')) {
-      return (registry.services ?? [])
+      rows = (registry.services ?? [])
         .map((service, ordinal) => ({
           serviceName: service.serviceName,
           displayName: service.displayName,
@@ -182,9 +201,10 @@ const mockReadForRegistry = (registry: ContractRegistry): void => {
           ordinal,
         }))
         .reverse();
+      return toNeo4jResult(rows);
     }
     if (cypher.includes('ContractLink')) {
-      return registry.crossLinks
+      rows = registry.crossLinks
         .map((link, ordinal) => ({
           fromRepo: link.from.repo,
           fromService: link.from.service ?? null,
@@ -209,9 +229,10 @@ const mockReadForRegistry = (registry: ContractRegistry): void => {
           ordinal,
         }))
         .reverse();
+      return toNeo4jResult(rows);
     }
     if (cypher.includes('MATCH (c:Contract')) {
-      return registry.contracts
+      rows = registry.contracts
         .map((contract, ordinal) => ({
           contractId: contract.contractId,
           type: contract.type,
@@ -227,8 +248,9 @@ const mockReadForRegistry = (registry: ContractRegistry): void => {
           ordinal,
         }))
         .reverse();
+      return toNeo4jResult(rows);
     }
-    return [];
+    return toNeo4jResult(rows);
   });
 };
 
@@ -551,7 +573,7 @@ describe('replaceGroupAssociation', () => {
     const failureIndex = txRun.mock.calls.findIndex(([cypher]) =>
       cypher.includes('UNWIND $contracts AS row'),
     );
-    expect(failureIndex).toBeGreaterThan(0);
+    expect(failureIndex).toBe(4);
     expect(txRun.mock.calls).toHaveLength(failureIndex + 1);
     expect(txRun.mock.calls.some(([cypher]) => cypher.includes('UNWIND $links AS row'))).toBe(
       false,
@@ -926,13 +948,16 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
       nested: { a: 1 },
     });
 
-    expect(executeReadCypher).toHaveBeenCalledTimes(5);
-    for (const [cypher, params] of executeReadCypher.mock.calls) {
+    expect(executeReadCypher).not.toHaveBeenCalled();
+    expect(withNeo4jSession).toHaveBeenCalledTimes(1);
+    expect(executeRead).toHaveBeenCalledTimes(1);
+    expect(readTxRun).toHaveBeenCalledTimes(5);
+    for (const [cypher, params] of readTxRun.mock.calls) {
       expect(cypher).toContain('$groupName');
       expect(params).toEqual({ groupName: 'shop' });
       expect(cypher).not.toContain('shop');
     }
-    const queries = executeReadCypher.mock.calls.map(([cypher]) => cypher);
+    const queries = readTxRun.mock.calls.map(([cypher]) => cypher);
     expect(queries[0]).toContain('MATCH (g:Group');
     expect(queries[1]).toContain('MATCH (s:RepoSnapshot');
     expect(queries[1]).toContain('ORDER BY s.ordinal ASC');
@@ -967,20 +992,21 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
       suppressedMatchStages: [],
     });
 
-    executeReadCypher.mockImplementation(async (cypher: string) => {
-      if (cypher.includes('MATCH (g:Group')) {
-        return [
-          {
-            ...base,
-            hasUnreadableRepos: false,
-            unreadableRepos: [],
-            hasSuppressedMatchStages: false,
-            suppressedMatchStages: [],
-          },
-        ];
-      }
-      return [];
-    });
+    readTxRun.mockImplementation(async (cypher: string) =>
+      toNeo4jResult(
+        cypher.includes('MATCH (g:Group')
+          ? [
+              {
+                ...base,
+                hasUnreadableRepos: false,
+                unreadableRepos: [],
+                hasSuppressedMatchStages: false,
+                suppressedMatchStages: [],
+              },
+            ]
+          : [],
+      ),
+    );
 
     const unrecorded = await readGroupAssociation('tri');
     expect(unrecorded).not.toBeNull();
@@ -990,20 +1016,21 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
     expect(unrecorded?.unreadableRepos).toBeUndefined();
     expect(unrecorded?.suppressedMatchStages).toBeUndefined();
 
-    executeReadCypher.mockImplementation(async (cypher: string) => {
-      if (cypher.includes('MATCH (g:Group')) {
-        return [
-          {
-            ...base,
-            hasUnreadableRepos: true,
-            unreadableRepos: [],
-            hasSuppressedMatchStages: true,
-            suppressedMatchStages: [],
-          },
-        ];
-      }
-      return [];
-    });
+    readTxRun.mockImplementation(async (cypher: string) =>
+      toNeo4jResult(
+        cypher.includes('MATCH (g:Group')
+          ? [
+              {
+                ...base,
+                hasUnreadableRepos: true,
+                unreadableRepos: [],
+                hasSuppressedMatchStages: true,
+                suppressedMatchStages: [],
+              },
+            ]
+          : [],
+      ),
+    );
 
     const measuredEmpty = await readGroupAssociation('tri');
     expect(measuredEmpty).not.toBeNull();
@@ -1040,9 +1067,10 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
     );
     expect('service' in contractCall?.[1].contracts[0]).toBe(false);
 
-    executeReadCypher.mockImplementation(async (cypher: string) => {
+    readTxRun.mockImplementation(async (cypher: string) => {
+      let rows: Array<Record<string, any>> = [];
       if (cypher.includes('MATCH (g:Group')) {
-        return [
+        rows = [
           {
             version: 3,
             generatedAt: registry.generatedAt,
@@ -1053,9 +1081,8 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
             suppressedMatchStages: [],
           },
         ];
-      }
-      if (cypher.includes('MATCH (c:Contract')) {
-        return [
+      } else if (cypher.includes('MATCH (c:Contract')) {
+        rows = [
           {
             contractId: contract.contractId,
             type: contract.type,
@@ -1072,7 +1099,7 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
           },
         ];
       }
-      return [];
+      return toNeo4jResult(rows);
     });
 
     const result = await readGroupAssociation('minimal');
@@ -1080,10 +1107,10 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
     expect('service' in (result?.contracts[0] ?? {})).toBe(false);
     expect(result?.contracts[0].meta).toEqual(contract.meta);
 
-    executeReadCypher.mockReset();
-    executeReadCypher.mockResolvedValueOnce([]);
+    readTxRun.mockReset();
+    readTxRun.mockResolvedValueOnce(toNeo4jResult([]));
     await expect(readGroupAssociation('ghost')).resolves.toBeNull();
-    expect(executeReadCypher).toHaveBeenCalledTimes(1);
+    expect(readTxRun).toHaveBeenCalledTimes(1);
 
     executeReadCypher.mockReset();
     executeReadCypher.mockResolvedValueOnce([]);
@@ -1365,6 +1392,7 @@ describe('errors and input validation', () => {
     expect(executeReadCypher).not.toHaveBeenCalled();
     expect(withNeo4jSession).not.toHaveBeenCalled();
     expect(txRun).not.toHaveBeenCalled();
+    expect(readTxRun).not.toHaveBeenCalled();
   });
 
   it('wraps Neo4j failures with group context and redacts credentials', async () => {
@@ -1373,6 +1401,7 @@ describe('errors and input validation', () => {
       'auth failed bolt://neo4j:env-top-secret@localhost:7687 Authorization: Bearer token-abc-123 password=env-top-secret',
     );
     executeReadCypher.mockRejectedValue(failure);
+    readTxRun.mockRejectedValue(failure);
 
     const operations: Array<() => Promise<unknown>> = [
       () => readGroupAssociation('secure-group'),
@@ -1387,7 +1416,7 @@ describe('errors and input validation', () => {
     ];
 
     for (const operation of operations) {
-      const error = await operation().catch((err) => err);
+      const error = (await operation().catch((err) => err)) as Error;
       expect(error).toBeInstanceOf(Error);
       expect(error.message).toContain('secure-group');
       expect(error.message).toContain('Neo4j group association');

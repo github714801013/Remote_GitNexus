@@ -1,7 +1,12 @@
-import neo4j from 'neo4j-driver';
-import { withNeo4jSession } from './driver.js';
+import neo4j, { type Session, type Transaction } from 'neo4j-driver';
+import { openNeo4jReadSession, withNeo4jSession } from './driver.js';
 import { executeReadCypher } from './read-adapter.js';
 import { sanitizeNeo4jError, sanitizeNeo4jErrorMessage } from './error-sanitizer.js';
+import {
+  GROUP_ASSOCIATION_CONSTRAINTS,
+  GROUP_ASSOCIATION_INDEXES,
+  NO_GROUP_ASSOCIATION_ERROR,
+} from './group-association-schema.js';
 import {
   contractNodeId,
   createContractLookupIndex,
@@ -24,30 +29,18 @@ import type {
   SymbolRef,
 } from '../group/types.js';
 
+export {
+  GROUP_ASSOCIATION_CONSTRAINTS,
+  GROUP_ASSOCIATION_INDEXES,
+  NO_GROUP_ASSOCIATION_ERROR,
+};
+
 /** 单次 UNWIND 写入批大小，避免超大组一次提交过多参数。 */
 export const GROUP_ASSOCIATION_WRITE_BATCH_SIZE = 500;
 /** Neo4j 组关联写入事务超时时间（毫秒）。 */
 export const GROUP_ASSOCIATION_WRITE_TIMEOUT_MS = 600_000;
 
 const GROUP_ASSOCIATION_LABELS = ['Group', 'RepoSnapshot', 'Service', 'Contract'] as const;
-/** 组关联节点唯一约束语句，按组区分命名空间。 */
-export const GROUP_ASSOCIATION_CONSTRAINTS: string[] = [
-  'CREATE CONSTRAINT gitnexus_Group_groupName IF NOT EXISTS FOR (n:`Group`) REQUIRE n.groupName IS UNIQUE',
-  'CREATE CONSTRAINT gitnexus_RepoSnapshot_group_repoPath IF NOT EXISTS FOR (n:`RepoSnapshot`) REQUIRE (n.groupName, n.repoPath) IS UNIQUE',
-  'CREATE CONSTRAINT gitnexus_Service_group_id IF NOT EXISTS FOR (n:`Service`) REQUIRE (n.groupName, n.id) IS UNIQUE',
-  'CREATE CONSTRAINT gitnexus_Contract_group_id IF NOT EXISTS FOR (n:`Contract`) REQUIRE (n.groupName, n.id) IS UNIQUE',
-];
-
-/** 组关联契约查询索引语句。 */
-export const GROUP_ASSOCIATION_INDEXES: string[] = [
-  'CREATE INDEX gitnexus_Contract_group_repo IF NOT EXISTS FOR (n:`Contract`) ON (n.groupName, n.repo)',
-  'CREATE INDEX gitnexus_Contract_group_contractId IF NOT EXISTS FOR (n:`Contract`) ON (n.groupName, n.contractId)',
-  'CREATE INDEX gitnexus_Contract_group_symbolUid IF NOT EXISTS FOR (n:`Contract`) ON (n.groupName, n.symbolUid)',
-];
-
-/** 组未同步到 Neo4j 时的统一错误文案。 */
-export const NO_GROUP_ASSOCIATION_ERROR = (groupName: string): string =>
-  `No Neo4j group association for group "${groupName}". Run group_sync first.`;
 
 const SCHEMA_ERROR_PREFIX = 'Failed to ensure Neo4j group association schema';
 const READ_ERROR_PREFIX = 'Failed to read Neo4j group association';
@@ -445,11 +438,61 @@ const chunk = <T>(items: T[], size: number): T[][] => {
   return chunks;
 };
 
-const readGroupRow = async (
+type ReadQueryRunner = (
+  cypher: string,
+  params?: Record<string, unknown>,
+) => Promise<Array<Record<string, any>>>;
+
+/** 组关联读取快照：同一只读事务内的元数据与跨仓查询，共享一个 Neo4j 快照视图。 */
+export interface GroupAssociationReadSnapshot {
+  meta: BridgeMeta;
+  queryNeighbors(params: AssociationNeighborQuery): Promise<AssociationNeighborRow[]>;
+  queryCrossings(fromRepo: string, limit: number): Promise<AssociationCrossingRow[]>;
+  close(): Promise<void>;
+}
+
+const mapNeo4jRecords = (result: any): Array<Record<string, any>> => {
+  const records = Array.isArray(result?.records) ? result.records : [];
+  return records.map((record: any) => {
+    const keys = Array.isArray(record?.keys) ? record.keys : Object.keys(record ?? {});
+    const row: Record<string, any> = {};
+    for (const key of keys) {
+      row[key] = typeof record?.get === 'function' ? record.get(key) : record[key];
+    }
+    return row;
+  });
+};
+
+const runInTransaction = (tx: Pick<Transaction, 'run'>): ReadQueryRunner => async (
+  cypher,
+  params = {},
+) => mapNeo4jRecords(await tx.run(cypher, params));
+
+const runAutoCommitRead: ReadQueryRunner = async (cypher, params = {}) =>
+  await executeReadCypher(cypher, params);
+
+const readGroupRowWith = async (
+  run: ReadQueryRunner,
   groupName: string,
 ): Promise<Record<string, any> | null> => {
-  const rows = await executeReadCypher(READ_GROUP_CYPHER, { groupName });
+  const rows = await run(READ_GROUP_CYPHER, { groupName });
   return rows && rows.length > 0 ? rows[0] : null;
+};
+
+const releaseReadSnapshot = async (
+  tx: Pick<Transaction, 'rollback'> | null,
+  session: Session | null,
+): Promise<void> => {
+  try {
+    if (tx) await tx.rollback();
+  } catch {
+    // session.close 会释放未结束的读取事务。
+  }
+  try {
+    if (session) await session.close();
+  } catch {
+    // 只读资源清理失败不能覆盖查询结果或原始错误。
+  }
 };
 
 const optionalRecordedArray = (
@@ -661,153 +704,136 @@ export const replaceGroupAssociation = async (
   }
 };
 
-/** 读取某组完整关联快照；组未同步时返回 null。 */
-export const readGroupAssociation = async (
+const buildRegistryFromRows = (
+  groupRow: Record<string, any>,
+  snapshotRows: Array<Record<string, any>>,
+  serviceRows: Array<Record<string, any>>,
+  contractRows: Array<Record<string, any>>,
+  linkRows: Array<Record<string, any>>,
+): ContractRegistry => {
+  const repoSnapshots: Record<string, RepoSnapshot> = {};
+  for (const row of snapshotRows) {
+    const repoPath = String(row.repoPath ?? '');
+    if (!repoPath) continue;
+    repoSnapshots[repoPath] = {
+      indexedAt: String(row.indexedAt ?? ''),
+      lastCommit: String(row.lastCommit ?? ''),
+    };
+  }
+
+  const services: ServiceNode[] = [];
+  for (const row of serviceRows) {
+    const serviceName = String(row.serviceName ?? '');
+    if (!serviceName) continue;
+    const displayName =
+      typeof row.displayName === 'string' && row.displayName.length > 0
+        ? row.displayName
+        : serviceName;
+    const repo = String(row.repo ?? '');
+    const service = optionalString(row.service);
+    const source = optionalString(row.source);
+    services.push({
+      serviceName,
+      displayName,
+      repo,
+      ...(service ? { service } : {}),
+      ...(source ? { source: source as ServiceNode['source'] } : {}),
+    });
+  }
+
+  const contracts: StoredContract[] = [];
+  for (const row of contractRows) {
+    const symbolName = String(row.symbolName ?? '');
+    const symbolRef = parseSymbolRef(
+      row.symbolRefJson ?? row.symbolRef,
+      row.filePath,
+      symbolName,
+    );
+    const service = optionalString(row.service);
+    contracts.push({
+      contractId: String(row.contractId ?? ''),
+      type: String(row.type ?? 'custom') as ContractType,
+      role: String(row.role ?? 'provider') as ContractRole,
+      repo: String(row.repo ?? ''),
+      ...(service ? { service } : {}),
+      symbolUid: String(row.symbolUid ?? ''),
+      symbolRef,
+      symbolName,
+      confidence: asNumber(row.confidence),
+      meta: parseJsonObject(row.metaJson ?? row.meta),
+    });
+  }
+
+  const crossLinks: CrossLink[] = [];
+  for (const row of linkRows) {
+    const from = readEndpoint(row, 'from', 'linkFromRepo');
+    const to = readEndpoint(row, 'to', 'linkToRepo');
+    const rawServiceName = row.serviceName ?? row.linkServiceName;
+    const serviceName =
+      rawServiceName === undefined || rawServiceName === null ? '' : String(rawServiceName);
+    const degraded = row.degraded === true;
+    crossLinks.push({
+      from,
+      to,
+      type: String(
+        row.type ?? row.linkType ?? row.consumerType ?? row.contractType ?? 'custom',
+      ) as ContractType,
+      contractId: String(row.contractId ?? row.linkContractId ?? ''),
+      matchType: String(row.matchType ?? row.linkMatchType ?? 'exact') as MatchType,
+      confidence: asNumber(row.confidence ?? row.linkConfidence),
+      ...(serviceName ? { serviceName } : {}),
+      ...(degraded ? { degraded: true } : {}),
+    });
+  }
+
+  const unreadableRepos = optionalRecordedArray(
+    groupRow,
+    'hasUnreadableRepos',
+    'unreadableRepos',
+  );
+  const suppressedMatchStages = optionalRecordedArray(
+    groupRow,
+    'hasSuppressedMatchStages',
+    'suppressedMatchStages',
+  );
+
+  return {
+    version: asNumber(groupRow.version),
+    generatedAt: typeof groupRow.generatedAt === 'string' ? groupRow.generatedAt : '',
+    repoSnapshots,
+    missingRepos: toStringArray(groupRow.missingRepos),
+    ...(unreadableRepos !== undefined ? { unreadableRepos } : {}),
+    ...(suppressedMatchStages !== undefined
+      ? { suppressedMatchStages: suppressedMatchStages as MatchType[] }
+      : {}),
+    ...(services.length > 0 ? { services } : {}),
+    contracts,
+    crossLinks,
+  };
+};
+
+const readRegistryWithRunner = async (
+  run: ReadQueryRunner,
   groupName: string,
 ): Promise<ContractRegistry | null> => {
-  assertGroupName(groupName);
-  try {
-    const groupRow = await readGroupRow(groupName);
-    if (!groupRow) return null;
+  const groupRow = await readGroupRowWith(run, groupName);
+  if (!groupRow) return null;
 
-    const snapshotRows = sortByOrdinal(
-      await executeReadCypher(READ_SNAPSHOTS_CYPHER, { groupName }),
-    );
-    const serviceRows = sortByOrdinal(
-      await executeReadCypher(READ_SERVICES_CYPHER, { groupName }),
-    );
-    const contractRows = sortByOrdinal(
-      await executeReadCypher(READ_CONTRACTS_CYPHER, { groupName }),
-    );
-    const linkRows = sortByOrdinal(
-      await executeReadCypher(READ_CONTRACT_LINKS_CYPHER, { groupName }),
-    );
+  const snapshotRows = sortByOrdinal(await run(READ_SNAPSHOTS_CYPHER, { groupName }));
+  const serviceRows = sortByOrdinal(await run(READ_SERVICES_CYPHER, { groupName }));
+  const contractRows = sortByOrdinal(await run(READ_CONTRACTS_CYPHER, { groupName }));
+  const linkRows = sortByOrdinal(await run(READ_CONTRACT_LINKS_CYPHER, { groupName }));
 
-    const repoSnapshots: Record<string, RepoSnapshot> = {};
-    for (const row of snapshotRows) {
-      const repoPath = String(row.repoPath ?? '');
-      if (!repoPath) continue;
-      repoSnapshots[repoPath] = {
-        indexedAt: String(row.indexedAt ?? ''),
-        lastCommit: String(row.lastCommit ?? ''),
-      };
-    }
-
-    const services: ServiceNode[] = [];
-    for (const row of serviceRows) {
-      const serviceName = String(row.serviceName ?? '');
-      if (!serviceName) continue;
-      const displayName =
-        typeof row.displayName === 'string' && row.displayName.length > 0
-          ? row.displayName
-          : serviceName;
-      const repo = String(row.repo ?? '');
-      const service = optionalString(row.service);
-      const source = optionalString(row.source);
-      services.push({
-        serviceName,
-        displayName,
-        repo,
-        ...(service ? { service } : {}),
-        ...(source ? { source: source as ServiceNode['source'] } : {}),
-      });
-    }
-
-    const contracts: StoredContract[] = [];
-    for (const row of contractRows) {
-      const symbolName = String(row.symbolName ?? '');
-      const symbolRef = parseSymbolRef(
-        row.symbolRefJson ?? row.symbolRef,
-        row.filePath,
-        symbolName,
-      );
-      const service = optionalString(row.service);
-      contracts.push({
-        contractId: String(row.contractId ?? ''),
-        type: String(row.type ?? 'custom') as ContractType,
-        role: String(row.role ?? 'provider') as ContractRole,
-        repo: String(row.repo ?? ''),
-        ...(service ? { service } : {}),
-        symbolUid: String(row.symbolUid ?? ''),
-        symbolRef,
-        symbolName,
-        confidence: asNumber(row.confidence),
-        meta: parseJsonObject(row.metaJson ?? row.meta),
-      });
-    }
-
-    const crossLinks: CrossLink[] = [];
-    for (const row of linkRows) {
-      const from = readEndpoint(row, 'from', 'linkFromRepo');
-      const to = readEndpoint(row, 'to', 'linkToRepo');
-      const rawServiceName = row.serviceName ?? row.linkServiceName;
-      const serviceName =
-        rawServiceName === undefined || rawServiceName === null ? '' : String(rawServiceName);
-      const degraded = row.degraded === true;
-      crossLinks.push({
-        from,
-        to,
-        type: String(
-          row.type ?? row.linkType ?? row.consumerType ?? row.contractType ?? 'custom',
-        ) as ContractType,
-        contractId: String(row.contractId ?? row.linkContractId ?? ''),
-        matchType: String(row.matchType ?? row.linkMatchType ?? 'exact') as MatchType,
-        confidence: asNumber(row.confidence ?? row.linkConfidence),
-        ...(serviceName ? { serviceName } : {}),
-        ...(degraded ? { degraded: true } : {}),
-      });
-    }
-
-    const unreadableRepos = optionalRecordedArray(
-      groupRow,
-      'hasUnreadableRepos',
-      'unreadableRepos',
-    );
-    const suppressedMatchStages = optionalRecordedArray(
-      groupRow,
-      'hasSuppressedMatchStages',
-      'suppressedMatchStages',
-    );
-
-    const registry: ContractRegistry = {
-      version: asNumber(groupRow.version),
-      generatedAt: typeof groupRow.generatedAt === 'string' ? groupRow.generatedAt : '',
-      repoSnapshots,
-      missingRepos: toStringArray(groupRow.missingRepos),
-      ...(unreadableRepos !== undefined ? { unreadableRepos } : {}),
-      ...(suppressedMatchStages !== undefined
-        ? { suppressedMatchStages: suppressedMatchStages as MatchType[] }
-        : {}),
-      ...(services.length > 0 ? { services } : {}),
-      contracts,
-      crossLinks,
-    };
-    return registry;
-  } catch (err) {
-    throw wrapAssociationError(READ_ERROR_PREFIX, groupName, err);
-  }
+  return buildRegistryFromRows(
+    groupRow,
+    snapshotRows,
+    serviceRows,
+    contractRows,
+    linkRows,
+  );
 };
 
-/** 读取某组关联完整性元数据；组未同步时返回 null。 */
-export const groupAssociationMeta = async (
-  groupName: string,
-): Promise<BridgeMeta | null> => {
-  assertGroupName(groupName);
-  try {
-    const groupRow = await readGroupRow(groupName);
-    if (!groupRow) return null;
-    return buildMetaFromGroupRow(groupRow);
-  } catch (err) {
-    throw wrapAssociationError(READ_ERROR_PREFIX, groupName, err);
-  }
-};
-
-/** 按组、方向与符号 UID 查询跨仓邻居行。 */
-export const queryAssociationNeighborRows = async (
-  groupName: string,
-  params: AssociationNeighborQuery,
-): Promise<AssociationNeighborRow[]> => {
-  assertGroupName(groupName);
+const assertNeighborQueryParams = (params: AssociationNeighborQuery): void => {
   if (!params || typeof params !== 'object') {
     throw new Error('params must be an object.');
   }
@@ -821,29 +847,29 @@ export const queryAssociationNeighborRows = async (
   if (params.direction !== 'upstream' && params.direction !== 'downstream') {
     throw new Error(DIRECTION_ERROR);
   }
-  if (params.uids.length === 0) return [];
+};
 
+const queryNeighborRowsWithRunner = async (
+  run: ReadQueryRunner,
+  groupName: string,
+  params: AssociationNeighborQuery,
+): Promise<AssociationNeighborRow[]> => {
+  if (params.uids.length === 0) return [];
   const cypher =
     params.direction === 'upstream' ? NEIGHBOR_UPSTREAM_CYPHER : NEIGHBOR_DOWNSTREAM_CYPHER;
   try {
-    const rows = await executeReadCypher(cypher, {
+    const rows = await run(cypher, {
       groupName,
       localRepo: params.localRepo,
       uids: params.uids,
     });
-    return rows as AssociationNeighborRow[];
+    return rows as unknown as AssociationNeighborRow[];
   } catch (err) {
     throw wrapAssociationError(QUERY_ERROR_PREFIX, groupName, err);
   }
 };
 
-/** 按组与来源仓库查询起点跨仓链接行，按置信度/契约 ID/UID 排序并受 limit 限制。 */
-export const queryAssociationCrossingsFrom = async (
-  groupName: string,
-  fromRepo: string,
-  limit: number,
-): Promise<AssociationCrossingRow[]> => {
-  assertGroupName(groupName);
+const assertCrossingsParams = (fromRepo: string, limit: number): void => {
   assertNonEmptyString(fromRepo, FROM_REPO_REQUIRED_ERROR);
   if (
     typeof limit !== 'number' ||
@@ -853,14 +879,121 @@ export const queryAssociationCrossingsFrom = async (
   ) {
     throw new Error(LIMIT_REQUIRED_ERROR);
   }
+};
+
+const queryCrossingsWithRunner = async (
+  run: ReadQueryRunner,
+  groupName: string,
+  fromRepo: string,
+  limit: number,
+): Promise<AssociationCrossingRow[]> => {
   try {
-    const rows = await executeReadCypher(CROSSINGS_FROM_CYPHER, {
+    const rows = await run(CROSSINGS_FROM_CYPHER, {
       groupName,
       fromRepo,
       limit: neo4j.int(limit),
     });
-    return rows as AssociationCrossingRow[];
+    return rows as unknown as AssociationCrossingRow[];
   } catch (err) {
     throw wrapAssociationError(QUERY_ERROR_PREFIX, groupName, err);
   }
+};
+
+/** 读取某组完整关联快照；组未同步时返回 null。 */
+export const readGroupAssociation = async (
+  groupName: string,
+): Promise<ContractRegistry | null> => {
+  assertGroupName(groupName);
+  try {
+    return await withNeo4jSession(async (session) => {
+      return await session.executeRead(async (tx) => {
+        return await readRegistryWithRunner(runInTransaction(tx), groupName);
+      });
+    });
+  } catch (err) {
+    throw wrapAssociationError(READ_ERROR_PREFIX, groupName, err);
+  }
+};
+
+/**
+ * 打开组关联读取快照：元数据与后续跨仓查询在同一只读事务内执行，
+ * 即使同步事务在查询步骤之间提交，也始终看到同一份完整旧/新快照。
+ * 调用方用完必须调用 close()。
+ */
+export const openGroupAssociationSnapshot = async (
+  groupName: string,
+): Promise<GroupAssociationReadSnapshot | null> => {
+  assertGroupName(groupName);
+  let session: Session | null = null;
+  let tx: Transaction | null = null;
+  try {
+    session = openNeo4jReadSession();
+    tx = await session.beginTransaction();
+    const run = runInTransaction(tx);
+    const groupRow = await readGroupRowWith(run, groupName);
+    if (!groupRow) {
+      await releaseReadSnapshot(tx, session);
+      return null;
+    }
+
+    let closed = false;
+    const activeTx = tx;
+    const activeSession = session;
+    const close = async (): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      await releaseReadSnapshot(activeTx, activeSession);
+    };
+
+    return {
+      meta: buildMetaFromGroupRow(groupRow),
+      queryNeighbors: async (params) => {
+        assertNeighborQueryParams(params);
+        return await queryNeighborRowsWithRunner(run, groupName, params);
+      },
+      queryCrossings: async (fromRepo, limit) => {
+        assertCrossingsParams(fromRepo, limit);
+        return await queryCrossingsWithRunner(run, groupName, fromRepo, limit);
+      },
+      close,
+    };
+  } catch (err) {
+    await releaseReadSnapshot(tx, session);
+    throw wrapAssociationError(READ_ERROR_PREFIX, groupName, err);
+  }
+};
+
+/** 读取某组关联完整性元数据；组未同步时返回 null。 */
+export const groupAssociationMeta = async (
+  groupName: string,
+): Promise<BridgeMeta | null> => {
+  assertGroupName(groupName);
+  try {
+    const groupRow = await readGroupRowWith(runAutoCommitRead, groupName);
+    if (!groupRow) return null;
+    return buildMetaFromGroupRow(groupRow);
+  } catch (err) {
+    throw wrapAssociationError(READ_ERROR_PREFIX, groupName, err);
+  }
+};
+
+/** 按组、方向与符号 UID 查询跨仓邻居行。 */
+export const queryAssociationNeighborRows = async (
+  groupName: string,
+  params: AssociationNeighborQuery,
+): Promise<AssociationNeighborRow[]> => {
+  assertGroupName(groupName);
+  assertNeighborQueryParams(params);
+  return await queryNeighborRowsWithRunner(runAutoCommitRead, groupName, params);
+};
+
+/** 按组与来源仓库查询起点跨仓链接行，按置信度/契约 ID/UID 排序并受 limit 限制。 */
+export const queryAssociationCrossingsFrom = async (
+  groupName: string,
+  fromRepo: string,
+  limit: number,
+): Promise<AssociationCrossingRow[]> => {
+  assertGroupName(groupName);
+  assertCrossingsParams(fromRepo, limit);
+  return await queryCrossingsWithRunner(runAutoCommitRead, groupName, fromRepo, limit);
 };

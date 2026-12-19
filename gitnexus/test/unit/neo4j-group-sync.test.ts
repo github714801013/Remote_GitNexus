@@ -7,7 +7,11 @@ import type { GroupConfig, ContractRegistry } from '../../src/core/group/types.j
 import type { GroupToolPort } from '../../src/core/group/service.js';
 import type { RegistryEntry } from '../../src/storage/repo-manager.js';
 import { INDEX_METADATA_FILE } from '../../src/storage/repo-meta.js';
-import { HttpRouteExtractor } from '../../src/core/group/extractors/http-route-extractor.js';
+import {
+  CONTAINING_FILES_QUERY,
+  HANDLES_ROUTE_QUERY,
+  HttpRouteExtractor,
+} from '../../src/core/group/extractors/http-route-extractor.js';
 
 const mocks = vi.hoisted(() => {
   const state = { neo4jEnabled: false };
@@ -349,7 +353,14 @@ describe('Neo4j 模式组同步', () => {
       ),
     ).toBe(true);
     expect(mocks.createNeo4jGroupExecutor).toHaveBeenCalledWith('Backend-Repo');
-    expect(executorRecorders[0].calls.length).toBeGreaterThan(0);
+    const calls = executorRecorders[0].calls;
+    expect(calls).toHaveLength(3);
+    expect(calls[0].query).toBe(HANDLES_ROUTE_QUERY);
+    expect(calls[1].query).toBe(CONTAINING_FILES_QUERY);
+    expect(calls[1].params).toEqual({ filePaths: ['src/routes.ts'] });
+    expect(calls[2].query).toContain("CodeRelation {type: 'FETCHES'}");
+    expect(calls[2].query).toContain('RETURN callerFile.id AS fileId');
+    expect(calls[2].params).toBeUndefined();
   });
 
   it('manifest 窗口解析为窗口内仓库创建 Neo4j 执行器且不调用本地初始化/固定', async () => {

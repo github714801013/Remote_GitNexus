@@ -12,6 +12,10 @@ const mocks = vi.hoisted(() => {
       if (!state.engine) throw new Error('fake Neo4j engine is not installed');
       return await work(state.engine.session);
     }),
+    openNeo4jReadSession: vi.fn(() => {
+      if (!state.engine) throw new Error('fake Neo4j engine is not installed');
+      return state.engine.session;
+    }),
     getNeo4jDriver: vi.fn(),
     closeNeo4j: vi.fn(async () => undefined),
   };
@@ -23,6 +27,7 @@ interface FakeEngineLike {
 
 vi.mock('../../../src/core/neo4j/driver.js', () => ({
   withNeo4jSession: mocks.withNeo4jSession,
+  openNeo4jReadSession: mocks.openNeo4jReadSession,
   getNeo4jDriver: mocks.getNeo4jDriver,
   closeNeo4j: mocks.closeNeo4j,
 }));
@@ -33,6 +38,12 @@ import {
   readGroupAssociation,
   replaceGroupAssociation,
 } from '../../../src/core/neo4j/group-association-store.js';
+import {
+  closeGroupAssociation,
+  openGroupAssociation,
+  queryAssociationCrossingsFrom as querySourceCrossings,
+  queryAssociationNeighbors,
+} from '../../../src/core/group/association-source.js';
 import { GroupService } from '../../../src/core/group/service.js';
 
 type Row = Record<string, unknown>;
@@ -162,13 +173,37 @@ class FakeEngine {
   private seq = 0;
   runInterceptor?: (info: RunInfo) => void | Promise<void>;
   readonly ops: RunInfo[] = [];
+  sessionCloseCount = 0;
+  rollbackCount = 0;
+  commitCount = 0;
+
+  private cloneCommitted(): Map<string, GroupState> {
+    const view = new Map<string, GroupState>();
+    for (const [name, state] of this.committed) view.set(name, cloneState(state));
+    return view;
+  }
 
   readonly session = {
-    close: async (): Promise<void> => undefined,
+    close: async (): Promise<void> => {
+      this.sessionCloseCount += 1;
+    },
+    beginTransaction: async (): Promise<any> => {
+      const txId = `tx-${++this.seq}`;
+      const view = this.cloneCommitted();
+      return {
+        run: async (cypher: string, params: Row = {}) =>
+          this.runQuery(txId, 'read', cypher, params, view, new Set()),
+        rollback: async (): Promise<void> => {
+          this.rollbackCount += 1;
+        },
+        commit: async (): Promise<void> => {
+          this.commitCount += 1;
+        },
+      };
+    },
     executeRead: async (work: (tx: any) => Promise<unknown>): Promise<unknown> => {
       const txId = `tx-${++this.seq}`;
-      const view = new Map<string, GroupState>();
-      for (const [name, state] of this.committed) view.set(name, cloneState(state));
+      const view = this.cloneCommitted();
       const tx = {
         run: async (cypher: string, params: Row = {}) =>
           this.runQuery(txId, 'read', cypher, params, view, new Set()),
@@ -528,6 +563,7 @@ const writeGroupYaml = (home: string, name: string): void => {
 
 beforeEach(() => {
   mocks.withNeo4jSession.mockClear();
+  mocks.openNeo4jReadSession.mockClear();
   engine = new FakeEngine();
   mocks.state.engine = engine;
   tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-neo4j-concurrency-'));
@@ -798,5 +834,114 @@ describe('Neo4j 组关联并发替换与快照一致性', () => {
       duplicateContractIds: 0,
       duplicateLinks: 0,
     });
+  });
+
+  it('读取步骤之间同步事务提交时 readGroupAssociation 仍返回同一旧快照', async () => {
+    const oldReg = makeRegistry('read-old');
+    await replaceGroupAssociation('shop', oldReg);
+    const newReg = makeRegistry('read-new');
+    let committedDuringRead = false;
+    engine.runInterceptor = async (info) => {
+      if (info.mode !== 'read' || info.kind !== 'readSnapshots' || committedDuringRead) return;
+      committedDuringRead = true;
+      await replaceGroupAssociation('shop', newReg);
+    };
+
+    const result = await readGroupAssociation('shop');
+
+    expect(committedDuringRead).toBe(true);
+    expect(result).toStrictEqual(oldReg);
+    const readOps = engine.ops.filter((op) => op.mode === 'read');
+    expect(readOps).toHaveLength(5);
+    expect(readOps.map((op) => op.kind)).toEqual([
+      'readGroup',
+      'readSnapshots',
+      'readServices',
+      'readContracts',
+      'readLinks',
+    ]);
+    expect(new Set(readOps.map((op) => op.txId)).size).toBe(1);
+    expect(await readGroupAssociation('shop')).toStrictEqual(newReg);
+  });
+
+  it('openGroupAssociation 跨查询固定同一只读快照并在 close 时释放事务与会话', async () => {
+    const oldReg = makeRegistry('snap-old');
+    await replaceGroupAssociation('shop', oldReg);
+    const newReg = makeRegistry('snap-new');
+    const groupDir = path.join(tmpHome, 'groups', 'shop');
+
+    const source = await openGroupAssociation('shop', groupDir);
+    if ('error' in source) throw new Error(source.error);
+    expect(source.kind).toBe('neo4j');
+    expect(source.meta.generatedAt).toBe(oldReg.generatedAt);
+
+    const firstNeighbors = await queryAssociationNeighbors(source, {
+      localRepo: 'app/web',
+      uids: ['Method:consumer-snap-old'],
+      direction: 'downstream',
+    });
+    expect(firstNeighbors).toHaveLength(1);
+    expect(firstNeighbors[0].neighborUid).toBe('Method:provider-snap-old');
+
+    // 同步事务在两次查询之间提交，已打开的读取快照仍应看到完整旧数据。
+    await replaceGroupAssociation('shop', newReg);
+
+    const secondNeighbors = await queryAssociationNeighbors(source, {
+      localRepo: 'app/web',
+      uids: ['Method:consumer-snap-new'],
+      direction: 'downstream',
+    });
+    expect(secondNeighbors).toEqual([]);
+    const oldCrossings = await querySourceCrossings(source, 'app/web', 10);
+    expect(oldCrossings).toHaveLength(1);
+    expect(oldCrossings[0].contractId).toContain('snap-old');
+
+    const snapshotReadOps = engine.ops.filter((op) => op.mode === 'read');
+    expect(snapshotReadOps).toHaveLength(4);
+    expect(snapshotReadOps.map((op) => op.kind)).toEqual([
+      'readGroup',
+      'readNeighbors',
+      'readNeighbors',
+      'readCrossings',
+    ]);
+    expect(new Set(snapshotReadOps.map((op) => op.txId)).size).toBe(1);
+
+    const rollbacksBefore = engine.rollbackCount;
+    const closesBefore = engine.sessionCloseCount;
+    await closeGroupAssociation(source);
+    expect(engine.rollbackCount).toBe(rollbacksBefore + 1);
+    expect(engine.sessionCloseCount).toBe(closesBefore + 1);
+    await closeGroupAssociation(source);
+    expect(engine.rollbackCount).toBe(rollbacksBefore + 1);
+    expect(engine.sessionCloseCount).toBe(closesBefore + 1);
+
+    const reopened = await openGroupAssociation('shop', groupDir);
+    if ('error' in reopened) throw new Error(reopened.error);
+    expect(reopened.meta.generatedAt).toBe(newReg.generatedAt);
+    const newNeighbors = await queryAssociationNeighbors(reopened, {
+      localRepo: 'app/web',
+      uids: ['Method:consumer-snap-new'],
+      direction: 'downstream',
+    });
+    expect(newNeighbors).toHaveLength(1);
+    expect(newNeighbors[0].neighborUid).toBe('Method:provider-snap-new');
+    const newCrossings = await querySourceCrossings(reopened, 'app/web', 10);
+    expect(newCrossings).toHaveLength(1);
+    expect(newCrossings[0].contractId).toContain('snap-new');
+    await closeGroupAssociation(reopened);
+  });
+
+  it('未同步组打开快照返回未同步错误并释放只读事务与会话', async () => {
+    const rollbacksBefore = engine.rollbackCount;
+    const closesBefore = engine.sessionCloseCount;
+
+    const missing = await openGroupAssociation(
+      'ghost',
+      path.join(tmpHome, 'groups', 'ghost'),
+    );
+
+    expect('error' in missing && missing.error).toContain('ghost');
+    expect(engine.rollbackCount).toBe(rollbacksBefore + 1);
+    expect(engine.sessionCloseCount).toBe(closesBefore + 1);
   });
 });

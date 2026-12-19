@@ -20,7 +20,8 @@ const bridgeHandle = {
 
 const mocks = vi.hoisted(() => ({
   isNeo4jBackendEnabled: vi.fn(() => true),
-  groupAssociationMeta: vi.fn(),
+  openGroupAssociationSnapshot: vi.fn(),
+  closeSnapshot: vi.fn(),
   queryAssociationNeighborRows: vi.fn(),
   queryAssociationCrossingsFrom: vi.fn(),
   readBridgeMeta: vi.fn(),
@@ -37,7 +38,7 @@ vi.mock('../../src/core/neo4j/config.js', () => ({
 vi.mock('../../src/core/neo4j/group-association-store.js', () => ({
   NO_GROUP_ASSOCIATION_ERROR: (groupName: string) =>
     `No Neo4j group association for group "${groupName}". Run group_sync first.`,
-  groupAssociationMeta: mocks.groupAssociationMeta,
+  openGroupAssociationSnapshot: mocks.openGroupAssociationSnapshot,
   queryAssociationNeighborRows: mocks.queryAssociationNeighborRows,
   queryAssociationCrossingsFrom: mocks.queryAssociationCrossingsFrom,
 }));
@@ -94,6 +95,25 @@ const makeMeta = (overrides: Partial<BridgeMeta> = {}): BridgeMeta => ({
 const noGroupAssociationError = (groupName: string): string =>
   `No Neo4j group association for group "${groupName}". Run group_sync first.`;
 
+const makeSnapshot = (meta: BridgeMeta, groupName: string) => ({
+  meta,
+  queryNeighbors: (params: unknown) =>
+    mocks.queryAssociationNeighborRows(groupName, params),
+  queryCrossings: (fromRepo: string, limit: number) =>
+    mocks.queryAssociationCrossingsFrom(groupName, fromRepo, limit),
+  close: mocks.closeSnapshot,
+});
+
+const mockAssociationSnapshot = (meta: BridgeMeta | null): void => {
+  if (meta === null) {
+    mocks.openGroupAssociationSnapshot.mockResolvedValue(null);
+    return;
+  }
+  mocks.openGroupAssociationSnapshot.mockImplementation(async (groupName: string) =>
+    makeSnapshot(meta, groupName),
+  );
+};
+
 const poisonLocalArtifacts = (groupDir: string): void => {
   fs.writeFileSync(path.join(groupDir, 'bridge.lbug'), 'not-a-real-bridge', 'utf8');
   fs.writeFileSync(path.join(groupDir, 'meta.json'), '{broken meta', 'utf8');
@@ -110,7 +130,9 @@ beforeEach(() => {
   poisonLocalArtifacts(groupDir);
 
   mocks.isNeo4jBackendEnabled.mockReset().mockReturnValue(true);
-  mocks.groupAssociationMeta.mockReset().mockResolvedValue(makeMeta());
+  mocks.openGroupAssociationSnapshot.mockReset();
+  mocks.closeSnapshot.mockReset().mockResolvedValue(undefined);
+  mockAssociationSnapshot(makeMeta());
   mocks.queryAssociationNeighborRows.mockReset().mockResolvedValue([]);
   mocks.queryAssociationCrossingsFrom.mockReset().mockResolvedValue([]);
   mocks.readBridgeMeta.mockReset().mockResolvedValue(makeMeta());
@@ -216,7 +238,7 @@ describe('Neo4j 模式跨仓 impact', () => {
       uids: ['Function:src/api.ts:publish'],
       direction: 'upstream',
     });
-    const cross = (result as { cross: Array<Record<string, unknown>> }).cross;
+    const cross = (result as unknown as { cross: Array<Record<string, unknown>> }).cross;
     expect(cross).toHaveLength(2);
     expect(cross[0]).toMatchObject({
       repo: 'frontend-registry',
@@ -406,7 +428,7 @@ describe('Neo4j 模式跨仓 impact', () => {
   });
 
   it('完整性元数据按三态折叠为截断原因', async () => {
-    mocks.groupAssociationMeta.mockResolvedValue(
+    mockAssociationSnapshot(
       makeMeta({
         missingRepos: ['svc/missing'],
         unreadableRepos: ['svc/unreadable'],
@@ -425,7 +447,7 @@ describe('Neo4j 模式跨仓 impact', () => {
     });
     expect([...structural.truncatedRepos].sort()).toEqual(['svc/missing', 'svc/unreadable']);
 
-    mocks.groupAssociationMeta.mockResolvedValue(
+    mockAssociationSnapshot(
       makeMeta({ suppressedMatchStages: ['wildcard'] }),
     );
     const suppressed = (await runImpact(makePort())) as {
@@ -440,7 +462,7 @@ describe('Neo4j 模式跨仓 impact', () => {
       truncatedRepos: [],
     });
 
-    mocks.groupAssociationMeta.mockResolvedValue(makeMeta());
+    mockAssociationSnapshot(makeMeta());
     const clean = (await runImpact(makePort())) as Record<string, unknown>;
     expect(clean).toMatchObject({ truncated: false, truncatedRepos: [] });
     expect(clean).not.toHaveProperty('truncationReason');
@@ -448,7 +470,7 @@ describe('Neo4j 模式跨仓 impact', () => {
   });
 
   it('未同步返回稳定错误且不读取本地桥接或查询邻居', async () => {
-    mocks.groupAssociationMeta.mockResolvedValue(null);
+    mockAssociationSnapshot(null);
 
     const result = (await runImpact(makePort())) as { error?: string; cross?: unknown };
 
@@ -463,7 +485,7 @@ describe('Neo4j 模式跨仓 impact', () => {
 
   it('Neo4j 元数据异常包装为含组名的脱敏错误', async () => {
     vi.stubEnv('GITNEXUS_NEO4J_PASSWORD', 'p@ss-secret');
-    mocks.groupAssociationMeta.mockRejectedValue(
+    mocks.openGroupAssociationSnapshot.mockRejectedValue(
       new Error(
         'connect bolt://neo4j:uri-cred-9f2c@db.local:7687 failed p@ss-secret Authorization: Basic auth-header-9c2d',
       ),
@@ -500,6 +522,7 @@ describe('Neo4j 模式跨仓 impact', () => {
     expect(result.cross).toBeUndefined();
     expect(result.summary).toBeUndefined();
     expect(mocks.closeBridgeDb).not.toHaveBeenCalled();
+    expect(mocks.closeSnapshot).toHaveBeenCalledTimes(1);
   });
 
   it('Neo4j 模式不打开本地 bridge/meta/contracts 产物', async () => {
@@ -524,7 +547,8 @@ describe('Neo4j 模式跨仓 impact', () => {
     expect(mocks.getCachedBridgeReadOnly).not.toHaveBeenCalled();
     expect(mocks.queryBridge).not.toHaveBeenCalled();
     expect(mocks.closeBridgeDb).not.toHaveBeenCalled();
-    expect(mocks.groupAssociationMeta).toHaveBeenCalledWith(GROUP);
+    expect(mocks.openGroupAssociationSnapshot).toHaveBeenCalledWith(GROUP);
+    expect(mocks.closeSnapshot).toHaveBeenCalledTimes(1);
     // 本地损坏文件未被读取，否则会按本地 schema 错误提前失败。
     expect(fs.readFileSync(path.join(groupDir, 'meta.json'), 'utf8')).toBe('{broken meta');
   });
@@ -583,6 +607,7 @@ describe('Neo4j 模式跨仓 trace', () => {
     expect(mocks.getCachedBridgeReadOnly).not.toHaveBeenCalled();
     expect(mocks.queryBridge).not.toHaveBeenCalled();
     expect(mocks.closeBridgeDb).not.toHaveBeenCalled();
+    expect(mocks.closeSnapshot).toHaveBeenCalledTimes(1);
   });
 
   it('不超过 50 条时不标记截断', async () => {
@@ -691,7 +716,7 @@ describe('Neo4j 模式跨仓 trace', () => {
   });
 
   it('完整性元数据折叠到 trace not_found 结果', async () => {
-    mocks.groupAssociationMeta.mockResolvedValue(
+    mockAssociationSnapshot(
       makeMeta({
         missingRepos: ['svc/missing'],
         unreadableRepos: [TO_REPO],
@@ -720,7 +745,7 @@ describe('Neo4j 模式跨仓 trace', () => {
   });
 
   it('未同步时符号追踪与目标追踪都返回 status error 且不读取本地桥', async () => {
-    mocks.groupAssociationMeta.mockResolvedValue(null);
+    mockAssociationSnapshot(null);
     const port = makeTracePort(vi.fn(async () => ({ status: 'no_path' })) as GroupToolPort['trace']);
 
     const symbolResult = (await runGroupTrace(
@@ -774,6 +799,7 @@ describe('Neo4j 模式跨仓 trace', () => {
     expect(mocks.readBridgeMeta).not.toHaveBeenCalled();
     expect(mocks.queryBridge).not.toHaveBeenCalled();
     expect(mocks.closeBridgeDb).not.toHaveBeenCalled();
+    expect(mocks.closeSnapshot).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -797,7 +823,7 @@ describe('后端切换与本地行为保持', () => {
 
     const localResult = await runImpact(makePort());
 
-    expect(mocks.groupAssociationMeta).not.toHaveBeenCalled();
+    expect(mocks.openGroupAssociationSnapshot).not.toHaveBeenCalled();
     expect(mocks.queryAssociationNeighborRows).not.toHaveBeenCalled();
     expect(mocks.readBridgeMeta).toHaveBeenCalledWith(groupDir);
     expect(mocks.queryBridge).toHaveBeenCalledTimes(1);
@@ -813,13 +839,13 @@ describe('后端切换与本地行为保持', () => {
     mocks.queryBridge.mockClear();
     mocks.closeBridgeDb.mockClear();
     mocks.isNeo4jBackendEnabled.mockReturnValue(true);
-    mocks.groupAssociationMeta.mockResolvedValue(makeMeta());
+    mockAssociationSnapshot(makeMeta());
     mocks.queryAssociationNeighborRows.mockResolvedValue(rows);
 
     const neo4jResult = await runImpact(makePort());
 
     expect(neo4jResult).toEqual(localResult);
-    expect(mocks.groupAssociationMeta).toHaveBeenCalledWith(GROUP);
+    expect(mocks.openGroupAssociationSnapshot).toHaveBeenCalledWith(GROUP);
     expect(mocks.queryAssociationNeighborRows).toHaveBeenCalledWith(GROUP, {
       localRepo: 'app/backend',
       uids: ['Function:src/api.ts:publish'],
@@ -849,7 +875,7 @@ describe('后端切换与本地行为保持', () => {
       { name: GROUP, from: 'callUsers', to: 'getUsers' },
     );
 
-    expect(mocks.groupAssociationMeta).not.toHaveBeenCalled();
+    expect(mocks.openGroupAssociationSnapshot).not.toHaveBeenCalled();
     expect(mocks.queryAssociationCrossingsFrom).not.toHaveBeenCalled();
     expect(mocks.queryBridge).toHaveBeenCalledTimes(1);
     expect(String(mocks.queryBridge.mock.calls[0]![1])).toContain('LIMIT 51');
@@ -861,7 +887,7 @@ describe('后端切换与本地行为保持', () => {
     mocks.queryBridge.mockClear();
     mocks.closeBridgeDb.mockClear();
     mocks.isNeo4jBackendEnabled.mockReturnValue(true);
-    mocks.groupAssociationMeta.mockResolvedValue(makeMeta());
+    mockAssociationSnapshot(makeMeta());
     mocks.queryAssociationCrossingsFrom.mockResolvedValue(rows);
 
     const neo4jResult = await runGroupTrace(

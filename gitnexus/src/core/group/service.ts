@@ -36,6 +36,7 @@ import { getDefaultGitnexusDir, getGroupDir, listGroups, readContractRegistry } 
 // server startup, which never syncs.
 import { logger } from '../logger.js';
 import { isNeo4jBackendEnabled } from '../neo4j/config.js';
+import { NO_GROUP_ASSOCIATION_ERROR } from '../neo4j/group-association-schema.js';
 import { loadGroupRegistryForRead } from './association-source.js';
 import type {
   ContractRegistry,
@@ -319,10 +320,6 @@ function registryIdentifies(entries: RegistryEntry[], registryName: string): boo
   });
 }
 
-/** Neo4j 模式下 loadGroupRegistryForRead 仅在本地模式返回 null；此处兜底稳定错误。 */
-const NEO4J_GROUP_NOT_SYNCED_ERROR = (name: string): string =>
-  `No Neo4j group association for group "${name}". Run group_sync first.`;
-
 async function loadNeo4jGroupRegistry(
   name: string,
 ): Promise<
@@ -330,7 +327,7 @@ async function loadNeo4jGroupRegistry(
   | { ok: false; error: string }
 > {
   const loaded = await loadGroupRegistryForRead(name);
-  return loaded ?? { ok: false, error: NEO4J_GROUP_NOT_SYNCED_ERROR(name) };
+  return loaded ?? { ok: false, error: NO_GROUP_ASSOCIATION_ERROR(name) };
 }
 
 async function loadContractRegistryResilient(

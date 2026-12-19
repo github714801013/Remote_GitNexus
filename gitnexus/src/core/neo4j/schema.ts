@@ -4,7 +4,7 @@ import { FTS_INDEXES, type FTSIndexDefinition } from '../search/fts-schema.js';
 import {
   GROUP_ASSOCIATION_CONSTRAINTS,
   GROUP_ASSOCIATION_INDEXES,
-} from './group-association-store.js';
+} from './group-association-schema.js';
 
 export interface Neo4jSchemaOptions {
   embeddingDims?: number;

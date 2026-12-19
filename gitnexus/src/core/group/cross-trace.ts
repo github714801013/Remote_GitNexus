@@ -30,8 +30,8 @@ import { bridgeProvenanceUnknown, clampCrossDepth, crossRepoCompleteness } from 
 import type { CrossRepoCompleteness } from './completeness.js';
 import { truncationFields } from './completeness.js';
 import { compareCodeUnits } from '../../lib/utils.js';
-import { closeBridgeDb } from './bridge-db.js';
 import {
+  closeGroupAssociation,
   openGroupAssociation,
   queryAssociationCrossingsFrom,
   type GroupAssociationSource,
@@ -1263,7 +1263,7 @@ async function stitchCrossRepo(
     }
     throw err;
   } finally {
-    if (source.kind === 'local') await closeBridgeDb(source.handle);
+    await closeGroupAssociation(source);
   }
 }
 
@@ -1632,7 +1632,7 @@ async function stitchToDestination(
     }
     throw err;
   } finally {
-    if (source.kind === 'local') await closeBridgeDb(source.handle);
+    await closeGroupAssociation(source);
   }
 }
 

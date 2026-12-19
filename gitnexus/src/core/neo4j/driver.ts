@@ -24,6 +24,15 @@ export const getNeo4jDriver = (): Driver => {
   return cachedDriver;
 };
 
+/** 打开显式只读会话，供需要跨多步查询固定同一快照的组关联读取使用。 */
+export const openNeo4jReadSession = (): Session => {
+  const config = loadNeo4jConfig();
+  return getNeo4jDriver().session({
+    database: config.database,
+    defaultAccessMode: neo4j.session.READ,
+  });
+};
+
 export const withNeo4jSession = async <T>(
   work: (session: Session) => Promise<T> | T,
 ): Promise<T> => {

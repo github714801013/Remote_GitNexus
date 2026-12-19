@@ -45,7 +45,7 @@ Monorepo: **CLI/MCP** (`gitnexus/`) + **browser UI** (`gitnexus-web/`).
 | `explain`        | Persisted taint findings (source→sink data flows) — needs `analyze --pdg`                                                      |
 | `pdg_query`      | Control/data dependence — CDG (`mode: controls`) / REACHING_DEF (`mode: flows`) — needs `analyze --pdg`                        |
 | `group_list`     | List repo groups or details for one group                                                                                      |
-| `group_sync`     | Rebuild group Contract Registry (`contracts.json`) and bridge graph                                                            |
+| `group_sync`     | Sync group Contract Registry: local mode rebuilds `contracts.json` + bridge graph; Neo4j backend writes the group association to Neo4j            |
 
 `query`, `context`, and `impact` are group-aware: pass `repo: "@<groupName>"` (or `"@<groupName>/<memberPath>"` to scope to one member) plus optional `service: "<monorepo/path>"`. Group-mode `query` merges per-repo results via Reciprocal Rank Fusion; group-mode `impact` runs the local walk in the chosen member and fans out across boundaries via the Contract Bridge (`gitnexus/src/core/group/cross-impact.ts`). `trace` is also group-aware via `repo: "@<groupName>"` — but, unlike the others, it resolves `from`/`to` across **all** members (a `@<groupName>/<memberPath>` suffix is advisory for trace, not a scope); pass `from_uid`/`to_uid` to disambiguate a symbol name that occurs in more than one member.
 

@@ -7,15 +7,23 @@ import type { GroupConfig } from '../../../src/core/group/types.js';
 
 const mocks = vi.hoisted(() => ({
   txRun: vi.fn(),
+  readTxRun: vi.fn(),
   executeWrite: vi.fn(),
+  executeRead: vi.fn(),
   withNeo4jSession: vi.fn(),
   executeReadCypher: vi.fn(),
+  openNeo4jReadSession: vi.fn(),
+  beginTransaction: vi.fn(),
+  snapshotTxRun: vi.fn(),
+  rollbackTransaction: vi.fn(),
+  closeSession: vi.fn(),
   readRegistryStrict: vi.fn(async () => []),
   readRegistry: vi.fn(async () => []),
 }));
 
 vi.mock('../../../src/core/neo4j/driver.js', () => ({
   withNeo4jSession: mocks.withNeo4jSession,
+  openNeo4jReadSession: mocks.openNeo4jReadSession,
   getNeo4jDriver: vi.fn(),
   closeNeo4j: vi.fn(),
 }));
@@ -35,6 +43,7 @@ vi.mock('../../../src/storage/repo-manager.js', async (importOriginal) => {
 
 import {
   groupAssociationMeta,
+  openGroupAssociationSnapshot,
   queryAssociationCrossingsFrom,
   queryAssociationNeighborRows,
   readGroupAssociation,
@@ -45,7 +54,11 @@ import {
   HttpRouteExtractor,
   RESOLVE_BY_NAME_QUERY,
 } from '../../../src/core/group/extractors/http-route-extractor.js';
-import { queryAssociationNeighbors } from '../../../src/core/group/association-source.js';
+import {
+  closeGroupAssociation,
+  queryAssociationCrossingsFrom as querySourceCrossings,
+  queryAssociationNeighbors,
+} from '../../../src/core/group/association-source.js';
 import { syncGroup } from '../../../src/core/group/sync.js';
 import { _captureLogger } from '../../../src/core/logger.js';
 
@@ -105,17 +118,45 @@ const assertNoCredentialLeak = (surface: string): void => {
   expect(surface).not.toMatch(/Authorization:\s*Basic\s+(?!\[redacted\])/i);
 };
 
+const toNeo4jResult = (rows: Array<Record<string, any>>): { records: any[] } => ({
+  records: rows.map((row) => ({
+    keys: Object.keys(row),
+    get: (key: string) => row[key],
+  })),
+});
+
 const installDefaultMocks = (): void => {
   mocks.txRun.mockReset();
   mocks.txRun.mockImplementation(async () => ({ records: [] }));
+  mocks.readTxRun.mockReset();
+  mocks.readTxRun.mockImplementation(async () => toNeo4jResult([]));
   mocks.executeWrite.mockReset();
   mocks.executeWrite.mockImplementation(async (work: any) => work({ run: mocks.txRun }));
+  mocks.executeRead.mockReset();
+  mocks.executeRead.mockImplementation(async (work: any) => work({ run: mocks.readTxRun }));
   mocks.withNeo4jSession.mockReset();
   mocks.withNeo4jSession.mockImplementation(async (work: any) =>
-    work({ executeWrite: mocks.executeWrite }),
+    work({ executeWrite: mocks.executeWrite, executeRead: mocks.executeRead }),
   );
   mocks.executeReadCypher.mockReset();
   mocks.executeReadCypher.mockImplementation(async () => []);
+  mocks.openNeo4jReadSession.mockReset();
+  mocks.openNeo4jReadSession.mockImplementation(() => ({
+    beginTransaction: mocks.beginTransaction,
+    close: mocks.closeSession,
+  }));
+  mocks.beginTransaction.mockReset();
+  mocks.beginTransaction.mockImplementation(async () => ({
+    run: mocks.snapshotTxRun,
+    rollback: mocks.rollbackTransaction,
+    commit: vi.fn(async () => undefined),
+  }));
+  mocks.snapshotTxRun.mockReset();
+  mocks.snapshotTxRun.mockImplementation(async () => toNeo4jResult([]));
+  mocks.rollbackTransaction.mockReset();
+  mocks.rollbackTransaction.mockImplementation(async () => undefined);
+  mocks.closeSession.mockReset();
+  mocks.closeSession.mockImplementation(async () => undefined);
   mocks.readRegistryStrict.mockReset();
   mocks.readRegistryStrict.mockImplementation(async () => []);
   mocks.readRegistry.mockReset();
@@ -250,27 +291,33 @@ describe('Neo4j 组关联参数化与组隔离', () => {
     expect(linkCall).toBeDefined();
     expect(rawStringValues(linkCall?.[1])).toContain(hostileService);
 
-    mocks.executeReadCypher.mockReset();
-    mocks.executeReadCypher.mockImplementation(async (cypher: string) => {
-      if (cypher.includes('MATCH (g:Group')) {
-        return [
-          {
-            groupName: hostileGroup,
-            version: 1,
-            generatedAt: hostileGroup,
-            missingRepos: [],
-            hasUnreadableRepos: false,
-            unreadableRepos: [],
-            hasSuppressedMatchStages: false,
-            suppressedMatchStages: [],
-          },
-        ];
-      }
-      return [];
-    });
+    mocks.withNeo4jSession.mockClear();
+    mocks.executeRead.mockClear();
+    mocks.readTxRun.mockReset();
+    mocks.readTxRun.mockImplementation(async (cypher: string) =>
+      toNeo4jResult(
+        cypher.includes('MATCH (g:Group')
+          ? [
+              {
+                groupName: hostileGroup,
+                version: 1,
+                generatedAt: hostileGroup,
+                missingRepos: [],
+                hasUnreadableRepos: false,
+                unreadableRepos: [],
+                hasSuppressedMatchStages: false,
+                suppressedMatchStages: [],
+              },
+            ]
+          : [],
+      ),
+    );
     await readGroupAssociation(hostileGroup);
-    expect(mocks.executeReadCypher).toHaveBeenCalledTimes(5);
-    for (const [cypher, params] of mocks.executeReadCypher.mock.calls as Array<
+    expect(mocks.withNeo4jSession).toHaveBeenCalledTimes(1);
+    expect(mocks.executeRead).toHaveBeenCalledTimes(1);
+    expect(mocks.executeReadCypher).not.toHaveBeenCalled();
+    expect(mocks.readTxRun).toHaveBeenCalledTimes(5);
+    for (const [cypher, params] of mocks.readTxRun.mock.calls as Array<
       [string, Record<string, unknown>]
     >) {
       expect(cypher).not.toContain('HOSTILE_MARK');
@@ -377,23 +424,82 @@ describe('Neo4j 组关联参数化与组隔离', () => {
     }
   });
 
-  it('association-source 查询透传来源 groupName，不同来源组严格隔离', async () => {
-    mocks.executeReadCypher.mockResolvedValue([]);
-    const meta = {} as any;
+  it('association-source 使用打开时绑定组的只读快照，不同来源组严格隔离', async () => {
+    mocks.snapshotTxRun.mockImplementation(async (cypher: string) =>
+      toNeo4jResult(
+        cypher.includes('RETURN g.version AS version')
+          ? [
+              {
+                version: 1,
+                generatedAt: '2026-10-17T00:00:00.000Z',
+                missingRepos: [],
+                hasUnreadableRepos: false,
+                unreadableRepos: [],
+                hasSuppressedMatchStages: false,
+                suppressedMatchStages: [],
+              },
+            ]
+          : [],
+      ),
+    );
+    const snapshotA = await openGroupAssociationSnapshot(hostileGroup);
+    const snapshotB = await openGroupAssociationSnapshot('other-group');
+    if (!snapshotA || !snapshotB) throw new Error('expected snapshots');
+
     await queryAssociationNeighbors(
-      { kind: 'neo4j', groupName: hostileGroup, meta },
+      { kind: 'neo4j', groupName: hostileGroup, meta: snapshotA.meta, snapshot: snapshotA },
       { localRepo: 'app/web', uids: ['Method:x'], direction: 'downstream' },
     );
     await queryAssociationNeighbors(
-      { kind: 'neo4j', groupName: 'other-group', meta },
+      { kind: 'neo4j', groupName: 'other-group', meta: snapshotB.meta, snapshot: snapshotB },
       { localRepo: 'app/web', uids: ['Method:y'], direction: 'downstream' },
     );
-    const calls = mocks.executeReadCypher.mock.calls as Array<
+    await querySourceCrossings(
+      { kind: 'neo4j', groupName: hostileGroup, meta: snapshotA.meta, snapshot: snapshotA },
+      hostileRepo,
+      25,
+    );
+
+    const calls = mocks.snapshotTxRun.mock.calls as Array<
       [string, Record<string, unknown>]
     >;
-    expect(calls[0][1].groupName).toBe(hostileGroup);
-    expect(calls[1][1].groupName).toBe('other-group');
-    expect(calls[0][0]).not.toContain('HOSTILE_MARK');
+    expect(calls).toHaveLength(5);
+    expect(calls.map(([, params]) => params.groupName)).toEqual([
+      hostileGroup,
+      'other-group',
+      hostileGroup,
+      'other-group',
+      hostileGroup,
+    ]);
+    for (const [cypher] of calls) {
+      expect(cypher).not.toContain('HOSTILE_MARK');
+      expect(cypher).not.toContain(hostileGroup);
+      expect(cypher).not.toContain(hostileRepo);
+    }
+    expect(calls[2][1]).toMatchObject({
+      localRepo: 'app/web',
+      uids: ['Method:x'],
+    });
+    expect(calls[3][1]).toMatchObject({
+      localRepo: 'app/web',
+      uids: ['Method:y'],
+    });
+    expect(calls[4][1].fromRepo).toBe(hostileRepo);
+
+    await closeGroupAssociation({
+      kind: 'neo4j',
+      groupName: hostileGroup,
+      meta: snapshotA.meta,
+      snapshot: snapshotA,
+    });
+    await closeGroupAssociation({
+      kind: 'neo4j',
+      groupName: 'other-group',
+      meta: snapshotB.meta,
+      snapshot: snapshotB,
+    });
+    expect(mocks.rollbackTransaction).toHaveBeenCalledTimes(2);
+    expect(mocks.closeSession).toHaveBeenCalledTimes(2);
   });
 
   it('两个执行器按不同 repoId 写入作用域，互不混用', async () => {
@@ -474,6 +580,7 @@ describe('Neo4j 组关联空值与非法入参', () => {
 describe('Neo4j 组关联错误与日志脱敏', () => {
   it('store 读写错误的消息与 cause 不泄露密码、认证头与 token', async () => {
     mocks.executeReadCypher.mockRejectedValue(sensitiveFailure());
+    mocks.readTxRun.mockRejectedValue(sensitiveFailure());
     const readError = await readGroupAssociation('secure').catch((err) => err);
     expect(readError).toBeInstanceOf(Error);
     expect(readError.message).toContain('secure');
@@ -536,8 +643,16 @@ describe('Neo4j 组关联错误与日志脱敏', () => {
 
   it('association-source 查询异常与读取结果错误不含凭据', async () => {
     mocks.executeReadCypher.mockRejectedValue(sensitiveFailure());
+    const failedSnapshot = {
+      meta: {} as any,
+      queryNeighbors: async () => {
+        throw sensitiveFailure();
+      },
+      queryCrossings: async () => [],
+      close: async () => undefined,
+    };
     const queryError = await queryAssociationNeighbors(
-      { kind: 'neo4j', groupName: 'secure', meta: {} as any },
+      { kind: 'neo4j', groupName: 'secure', meta: {} as any, snapshot: failedSnapshot },
       { localRepo: 'app/web', uids: ['Method:x'], direction: 'upstream' },
     ).catch((err) => err);
     expect(queryError).toBeInstanceOf(Error);

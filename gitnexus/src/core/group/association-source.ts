@@ -3,13 +3,20 @@
  * 与 cross-impact/cross-trace 通过延迟动态 import 解耦，避免静态循环依赖。
  */
 import { isNeo4jBackendEnabled } from '../neo4j/config.js';
+import { NO_GROUP_ASSOCIATION_ERROR } from '../neo4j/group-association-schema.js';
 import { sanitizeNeo4jError, sanitizeNeo4jErrorMessage } from '../neo4j/error-sanitizer.js';
+import type { GroupAssociationReadSnapshot } from '../neo4j/group-association-store.js';
 import type { BridgeHandle, BridgeMeta, ContractRegistry } from './types.js';
 
-/** 组关联查询来源：本地桥接图或 Neo4j 组关联。 */
+/** 组关联查询来源：本地桥接图或持有同一只读快照的 Neo4j 组关联。 */
 export type GroupAssociationSource =
   | { kind: 'local'; handle: BridgeHandle; meta: BridgeMeta }
-  | { kind: 'neo4j'; groupName: string; meta: BridgeMeta };
+  | {
+      kind: 'neo4j';
+      groupName: string;
+      meta: BridgeMeta;
+      snapshot: GroupAssociationReadSnapshot;
+    };
 
 /** 打开组关联来源的结果；失败时返回错误文案。 */
 export type OpenGroupAssociationResult = GroupAssociationSource | { error: string };
@@ -46,9 +53,8 @@ export type GroupRegistryReadResult =
   | { ok: true; registry: ContractRegistry; skippedCorrupt: number; suppressionUnreadable: boolean }
   | { ok: false; error: string };
 
-/** 未同步错误与 group-association-store 保持同一文案，供无该导出的测试替身兜底。 */
-export const noGroupAssociationError = (groupName: string): string =>
-  `No Neo4j group association for group "${groupName}". Run group_sync first.`;
+/** 未同步错误与 group-association-store 保持同一文案。 */
+export const noGroupAssociationError = NO_GROUP_ASSOCIATION_ERROR;
 
 const associationError = (prefix: string, groupName: string, err: unknown): string => {
   const message = sanitizeNeo4jErrorMessage(err);
@@ -64,13 +70,11 @@ const associationQueryError = (groupName: string, err: unknown): string =>
 
 type AssociationStoreModule = typeof import('../neo4j/group-association-store.js');
 
-const unsyncedError = (store: AssociationStoreModule, groupName: string): string => {
-  const factory = store.NO_GROUP_ASSOCIATION_ERROR;
-  return typeof factory === 'function' ? factory(groupName) : noGroupAssociationError(groupName);
-};
+const unsyncedError = (groupName: string): string =>
+  NO_GROUP_ASSOCIATION_ERROR(groupName);
 
 /**
- * 打开组关联来源：本地模式沿用 ensureBridgeReady；Neo4j 模式只读组关联元数据，
+ * 打开组关联来源：本地模式沿用 ensureBridgeReady；Neo4j 模式打开只读快照，
  * 不触碰本地 bridge.lbug/meta.json。
  */
 export async function openGroupAssociation(
@@ -91,16 +95,16 @@ export async function openGroupAssociation(
     return { error: associationReadError(groupName, err) };
   }
 
-  let meta: BridgeMeta | null;
+  let snapshot: GroupAssociationReadSnapshot | null;
   try {
-    meta = await store.groupAssociationMeta(groupName);
+    snapshot = await store.openGroupAssociationSnapshot(groupName);
   } catch (err) {
     return { error: associationReadError(groupName, err) };
   }
-  if (meta === null) {
-    return { error: unsyncedError(store, groupName) };
+  if (snapshot === null) {
+    return { error: unsyncedError(groupName) };
   }
-  return { kind: 'neo4j', groupName, meta };
+  return { kind: 'neo4j', groupName, meta: snapshot.meta, snapshot };
 }
 
 /**
@@ -122,7 +126,7 @@ export async function loadGroupRegistryForRead(
   try {
     const registry = await store.readGroupAssociation(groupName);
     if (registry === null) {
-      return { ok: false, error: unsyncedError(store, groupName) };
+      return { ok: false, error: unsyncedError(groupName) };
     }
     return { ok: true, registry, skippedCorrupt: 0, suppressionUnreadable: false };
   } catch (err) {
@@ -130,16 +134,12 @@ export async function loadGroupRegistryForRead(
   }
 }
 
-const loadAssociationStore = async (): Promise<AssociationStoreModule> =>
-  await import('../neo4j/group-association-store.js');
-
 const queryNeo4jAssociation = async <T>(
   groupName: string,
-  run: (store: AssociationStoreModule) => Promise<T>,
+  run: () => Promise<T>,
 ): Promise<T> => {
   try {
-    const store = await loadAssociationStore();
-    return await run(store);
+    return await run();
   } catch (err) {
     throw new Error(associationQueryError(groupName, err), { cause: sanitizeNeo4jError(err) });
   }
@@ -162,8 +162,8 @@ export async function queryAssociationNeighbors(
     });
     return rows as unknown as AssociationNeighborRow[];
   }
-  return await queryNeo4jAssociation(source.groupName, (store) =>
-    store.queryAssociationNeighborRows(source.groupName, params),
+  return await queryNeo4jAssociation(source.groupName, () =>
+    source.snapshot.queryNeighbors(params),
   ) as AssociationNeighborRow[];
 }
 
@@ -181,7 +181,17 @@ export async function queryAssociationCrossingsFrom(
     });
     return rows as unknown as AssociationCrossingRow[];
   }
-  return await queryNeo4jAssociation(source.groupName, (store) =>
-    store.queryAssociationCrossingsFrom(source.groupName, fromRepo, limit),
+  return await queryNeo4jAssociation(source.groupName, () =>
+    source.snapshot.queryCrossings(fromRepo, limit),
   ) as AssociationCrossingRow[];
+}
+
+/** 关闭组关联来源：本地释放 bridge 句柄；Neo4j 释放只读快照事务与会话。 */
+export async function closeGroupAssociation(source: GroupAssociationSource): Promise<void> {
+  if (source.kind === 'local') {
+    const { closeBridgeDb } = await import('./bridge-db.js');
+    await closeBridgeDb(source.handle);
+    return;
+  }
+  await source.snapshot.close();
 }

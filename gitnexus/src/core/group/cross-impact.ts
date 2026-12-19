@@ -27,13 +27,13 @@ import {
 import { getGroupDir } from './storage.js';
 import {
   bridgeMetaMatchesFile,
-  closeBridgeDb,
   getCachedBridgeReadOnly,
   queryBridge,
   readBridgeMeta,
 } from './bridge-db.js';
 import { BRIDGE_SCHEMA_VERSION } from './bridge-schema.js';
 import {
+  closeGroupAssociation,
   openGroupAssociation,
   queryAssociationNeighbors,
   type GroupAssociationSource,
@@ -1008,7 +1008,7 @@ export async function runGroupImpact(
     }
     throw err;
   } finally {
-    if (source.kind === 'local') await closeBridgeDb(source.handle);
+    await closeGroupAssociation(source);
   }
 
   const localSum = (local as { summary?: Record<string, number> })?.summary || {};

@@ -22,9 +22,10 @@ import type {
 const mocks = vi.hoisted(() => ({
   isNeo4jBackendEnabled: vi.fn(() => true),
   groupAssociationMeta: vi.fn(),
+  openGroupAssociationSnapshot: vi.fn(),
   readGroupAssociation: vi.fn(),
-  queryAssociationNeighborRows: vi.fn(async () => []),
-  queryAssociationCrossingsFrom: vi.fn(async () => []),
+  queryAssociationNeighborRows: vi.fn(async (..._args: unknown[]) => [] as unknown[]),
+  queryAssociationCrossingsFrom: vi.fn(async (..._args: unknown[]) => [] as unknown[]),
   ensureBridgeReady: vi.fn(),
   checkStaleness: vi.fn(),
   readContractRegistry: vi.fn(),
@@ -43,6 +44,7 @@ vi.mock('../../src/core/neo4j/group-association-store.js', () => ({
   ensureGroupAssociationSchema: vi.fn(),
   replaceGroupAssociation: vi.fn(),
   groupAssociationMeta: mocks.groupAssociationMeta,
+  openGroupAssociationSnapshot: mocks.openGroupAssociationSnapshot,
   readGroupAssociation: mocks.readGroupAssociation,
   queryAssociationNeighborRows: mocks.queryAssociationNeighborRows,
   queryAssociationCrossingsFrom: mocks.queryAssociationCrossingsFrom,
@@ -207,6 +209,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.isNeo4jBackendEnabled.mockReturnValue(true);
   mocks.groupAssociationMeta.mockReset().mockResolvedValue(null);
+  mocks.openGroupAssociationSnapshot.mockReset().mockResolvedValue(null);
   mocks.readGroupAssociation.mockReset().mockResolvedValue(null);
   mocks.readContractRegistry.mockReset().mockResolvedValue(null);
   mocks.checkStaleness.mockReset().mockReturnValue({
@@ -243,6 +246,14 @@ const makePort = (overrides: Partial<GroupToolPort> = {}): GroupToolPort => ({
   ...overrides,
 });
 
+const makeSnapshot = (meta: BridgeMeta, groupName = 'shop') => ({
+  meta,
+  queryNeighbors: (params: any) => mocks.queryAssociationNeighborRows(groupName, params),
+  queryCrossings: (fromRepo: string, limit: number) =>
+    mocks.queryAssociationCrossingsFrom(groupName, fromRepo, limit),
+  close: vi.fn(async () => undefined),
+});
+
 describe('association-source 后端选择', () => {
   it('Neo4j 模式 openGroupAssociation 返回 neo4j 来源且不读取本地 bridge', async () => {
     const groupDir = path.join(home, 'groups', 'shop');
@@ -256,27 +267,29 @@ describe('association-source 后端选择', () => {
       pairedWithDatabase: true,
       repoListsUnreadable: false,
     };
-    mocks.groupAssociationMeta.mockResolvedValue(meta);
+    const snapshot = makeSnapshot(meta);
+    mocks.openGroupAssociationSnapshot.mockResolvedValue(snapshot);
 
     const source = await openGroupAssociation('shop', groupDir);
 
-    expect(source).toEqual({ kind: 'neo4j', groupName: 'shop', meta });
-    expect(mocks.groupAssociationMeta).toHaveBeenCalledWith('shop');
+    expect(source).toEqual({ kind: 'neo4j', groupName: 'shop', meta, snapshot });
+    expect(mocks.openGroupAssociationSnapshot).toHaveBeenCalledWith('shop');
     expect(mocks.ensureBridgeReady).not.toHaveBeenCalled();
   });
 
   it('Neo4j 模式组不存在时返回稳定未同步错误', async () => {
-    mocks.groupAssociationMeta.mockResolvedValue(null);
+    mocks.openGroupAssociationSnapshot.mockResolvedValue(null);
 
     const source = await openGroupAssociation('shop', path.join(home, 'groups', 'shop'));
 
     expect(source).toEqual({ error: noGroupAssociationError('shop') });
+    expect(mocks.openGroupAssociationSnapshot).toHaveBeenCalledWith('shop');
     expect(mocks.ensureBridgeReady).not.toHaveBeenCalled();
   });
 
   it('Neo4j 模式读取异常包装为含组名的脱敏错误', async () => {
     vi.stubEnv('GITNEXUS_NEO4J_PASSWORD', 'p@ss-secret');
-    mocks.groupAssociationMeta.mockRejectedValue(
+    mocks.openGroupAssociationSnapshot.mockRejectedValue(
       new Error(
         'connect bolt://neo4j:topsecret@db.local:7687 failed p@ss-secret Authorization: Basic dXNlcjp0b3BzZWNyZXQ=',
       ),
@@ -306,7 +319,7 @@ describe('association-source 后端选择', () => {
 
     expect(source).toEqual({ kind: 'local', handle, meta });
     expect(mocks.ensureBridgeReady).toHaveBeenCalledWith('/tmp/group');
-    expect(mocks.groupAssociationMeta).not.toHaveBeenCalled();
+    expect(mocks.openGroupAssociationSnapshot).not.toHaveBeenCalled();
   });
 
   it('本地模式 ensureBridgeReady 错误原样返回', async () => {
@@ -553,7 +566,7 @@ describe('GroupService.groupContracts — Neo4j 模式', () => {
     expect(result.error).toBeUndefined();
     expect(result.contracts).toHaveLength(4);
     expect(mocks.readGroupAssociation).not.toHaveBeenCalled();
-    expect(mocks.groupAssociationMeta).not.toHaveBeenCalled();
+    expect(mocks.openGroupAssociationSnapshot).not.toHaveBeenCalled();
   });
 });
 
@@ -878,7 +891,7 @@ describe('GroupService.groupQuery/groupContext — Neo4j 模式', () => {
     expect(queryResult.results).toHaveLength(2);
     expect(contextResult.results).toHaveLength(2);
     expect(mocks.readGroupAssociation).not.toHaveBeenCalled();
-    expect(mocks.groupAssociationMeta).not.toHaveBeenCalled();
+    expect(mocks.openGroupAssociationSnapshot).not.toHaveBeenCalled();
   });
 });
 
