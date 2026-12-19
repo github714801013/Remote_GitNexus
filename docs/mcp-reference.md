@@ -30,6 +30,17 @@
 
 > Per-repo read-only tools take an optional `repo` parameter. Omit it when only one repo is indexed, an MCP default is configured, or the GitNexus process cwd is inside a registered path without crossing into an unindexed nested Git checkout; otherwise pass it explicitly. Mutating tools require `repo` when multiple repos are indexed and no MCP default exists. Per-repo tools also take an optional `branch` for indexes pinned with `gitnexus analyze --branch`, except `read_file` and `grep`, which read the checkout and do not accept `branch`. Omitting `branch` queries the workspace index, which follows your checked-out working tree — switching branches and re-running `gitnexus analyze` updates it incrementally. `explain` and `pdg_query` need an index built with `gitnexus analyze --pdg`.
 
+### Repository knowledge tools (Bearer-authenticated remote MCP only)
+
+When `GITNEXUS_MCP_AUTH_TOKEN` is configured and Bearer authentication is installed for `/api/mcp`, two additional tools share terminology (`glossary`), confirmed code relationship graphs (`graph/<id>`), and verification maps (`verification/verify-<app>`) by normalized origin identity, independent of branch or checkout path:
+
+| Tool                   | What It Does                                                                                           |
+| ---------------------- | ------------------------------------------------------------------------------------------------------ |
+| `repo_knowledge_read`  | Return the manifest (versions and SHA-256, no content), or one unit's full content when `key` is given |
+| `repo_knowledge_write` | Publish one confirmed unit with `expected_version` and `confirmed_sha256`; stale writes are rejected   |
+
+Both follow the per-repo `repo` rules above. They are hidden without Bearer authentication, writes are rejected in read-only mode, and data is stored under `~/.gitnexus/repo-knowledge/` (or `GITNEXUS_HOME`), separate from the code index.
+
 ### Repository discovery
 
 `list_repos` returns a page of visible repositories. When `pagination.hasMore` is true, pass `pagination.nextOffset` as the next call's `offset`. Under an MCP allowlist, page totals and sibling lists include only allowed repositories. An allowed sibling can appear on a different page.

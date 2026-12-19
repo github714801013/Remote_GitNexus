@@ -23,6 +23,7 @@ export const MCP_READ_ONLY_TOOLS = new Set([
   'trace',
   'git_author_trace',
   'repo_changes',
+  'repo_knowledge_read',
 ]);
 
 const READ_ONLY_RENAME_SUMMARY =

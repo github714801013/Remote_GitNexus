@@ -65,6 +65,12 @@ import {
   resolveMcpResponseFilter,
   withoutMcpResponseFilterArgs,
 } from './response-filter.js';
+import {
+  handleRepoKnowledgeTool,
+  isRepoKnowledgeTool,
+  REPO_KNOWLEDGE_WRITE,
+  repoKnowledgeTools,
+} from './repo-knowledge.js';
 
 /**
  * Next-step hints appended to tool responses.
@@ -221,6 +227,8 @@ export function createMCPServer(
     repositoryPolicy?: McpRepositoryPolicy;
     /** Expose `refresh_index`; only the local `gitnexus mcp` command passes it (#3524). */
     refreshIndex?: boolean;
+    /** Expose repository knowledge tools; only authenticated transports enable them. */
+    knowledgeTools?: boolean;
   } = {},
 ): Server {
   const readOnly = resolveMcpReadOnlyMode();
@@ -314,31 +322,56 @@ export function createMCPServer(
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     const { readOnlyRequiresRepo, mutatingRequiresRepo } =
       await repositoryPolicy.toolSchemaRepoRequirements(backend);
+    const knowledgeTools = options.knowledgeTools
+      ? repoKnowledgeTools(readOnly)
+          .filter((tool) => repositoryPolicy.toolAllowed(tool.name))
+          .map((tool) => repositoryPolicy.toolForMcp(tool))
+          .map((tool) => {
+            const requiresRepo =
+              tool.name === REPO_KNOWLEDGE_WRITE && !readOnly
+                ? mutatingRequiresRepo
+                : readOnlyRequiresRepo;
+            return {
+              name: tool.name,
+              description: tool.description,
+              inputSchema: requiresRepo
+                ? {
+                    ...tool.inputSchema,
+                    required: [...new Set([...tool.inputSchema.required, 'repo'])],
+                  }
+                : tool.inputSchema,
+              annotations: tool.annotations,
+            };
+          })
+      : [];
     return {
-      tools: (refreshEnabled ? [...GITNEXUS_TOOLS, REFRESH_INDEX_TOOL] : GITNEXUS_TOOLS)
-        .filter(
-          (tool) =>
-            (!readOnly || MCP_READ_ONLY_TOOLS.has(tool.name)) &&
-            repositoryPolicy.toolAllowed(tool.name),
-        )
-        .map((tool) => repositoryPolicy.toolForMcp(toolForReadOnlyMcp(tool, readOnly)))
-        .map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          inputSchema:
-            // Read-only `rename` is preview-only, so it follows the read-tool rule.
-            ((tool.name === 'rename' && !readOnly) || tool.name === MCP_REFRESH_TOOL
-              ? mutatingRequiresRepo
-              : readOnlyRequiresRepo) &&
-            tool.name !== 'query' &&
-            REPO_SCOPED_TOOLS.has(tool.name)
-              ? {
-                  ...tool.inputSchema,
-                  required: [...new Set([...tool.inputSchema.required, 'repo'])],
-                }
-              : tool.inputSchema,
-          annotations: tool.annotations,
-        })),
+      tools: [
+        ...(refreshEnabled ? [...GITNEXUS_TOOLS, REFRESH_INDEX_TOOL] : GITNEXUS_TOOLS)
+          .filter(
+            (tool) =>
+              (!readOnly || MCP_READ_ONLY_TOOLS.has(tool.name)) &&
+              repositoryPolicy.toolAllowed(tool.name),
+          )
+          .map((tool) => repositoryPolicy.toolForMcp(toolForReadOnlyMcp(tool, readOnly)))
+          .map((tool) => ({
+            name: tool.name,
+            description: tool.description,
+            inputSchema:
+              // Read-only `rename` is preview-only, so it follows the read-tool rule.
+              ((tool.name === 'rename' && !readOnly) || tool.name === MCP_REFRESH_TOOL
+                ? mutatingRequiresRepo
+                : readOnlyRequiresRepo) &&
+              tool.name !== 'query' &&
+              REPO_SCOPED_TOOLS.has(tool.name)
+                ? {
+                    ...tool.inputSchema,
+                    required: [...new Set([...tool.inputSchema.required, 'repo'])],
+                  }
+                : tool.inputSchema,
+            annotations: tool.annotations,
+          })),
+        ...knowledgeTools,
+      ],
     };
   });
 
@@ -350,6 +383,17 @@ export function createMCPServer(
     try {
       const typedArgs = args as Record<string, unknown> | undefined;
       assertMcpReadOnlyToolCall(name, typedArgs, readOnly);
+      if (isRepoKnowledgeTool(name)) {
+        if (!options.knowledgeTools) {
+          throw new Error(`工具 "${name}" 未启用：仅在使用 Bearer 鉴权的远端 MCP 服务中开放。`);
+        }
+        const knowledgeResult = await handleRepoKnowledgeTool(scopedBackend, name, typedArgs, {
+          readOnly,
+        });
+        return {
+          content: [{ type: 'text', text: JSON.stringify(knowledgeResult) }],
+        };
+      }
       assertMcpRefreshToolCall(name, refreshEnabled);
       const schemaSource = schemaSourceToolName(name);
       const advertisedTool = findToolDefinition(schemaSource);

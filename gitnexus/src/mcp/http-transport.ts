@@ -232,6 +232,7 @@ export function createStreamableHttpHandler(
     port?: number;
     repositoryPolicy?: McpRepositoryPolicy;
     refreshIndex?: boolean;
+    knowledgeTools?: boolean;
   } = {},
 ): {
   handler: (req: Request, res: Response) => Promise<void>;
@@ -372,6 +373,7 @@ export function createStreamableHttpHandler(
       : createMCPServer(backend, {
           repositoryPolicy: sessionPolicy,
           refreshIndex: opts.refreshIndex,
+          knowledgeTools: opts.knowledgeTools,
         });
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
@@ -428,6 +430,7 @@ export function createSseHandlers(
     port?: number;
     repositoryPolicy?: McpRepositoryPolicy;
     refreshIndex?: boolean;
+    knowledgeTools?: boolean;
   } = {},
 ): {
   sseHandler: (req: Request, res: Response) => Promise<void>;
@@ -467,6 +470,7 @@ export function createSseHandlers(
     const server = createMCPServer(backend, {
       repositoryPolicy: sessionPolicy,
       refreshIndex: opts.refreshIndex,
+      knowledgeTools: opts.knowledgeTools,
     });
 
     sseSessions.set(transport.sessionId, { server, transport, lastActivity: Date.now() });
@@ -616,6 +620,7 @@ export async function startMcpHttpServer(
     port,
     repositoryPolicy,
     refreshIndex,
+    knowledgeTools: Boolean(authToken),
   });
   app.all('/mcp', auth, jsonBody, (req: Request, res: Response) => {
     void streamable.handler(req, res).catch((err: unknown) => {
@@ -636,6 +641,7 @@ export async function startMcpHttpServer(
     port,
     repositoryPolicy,
     refreshIndex,
+    knowledgeTools: Boolean(authToken),
   });
   app.get('/sse', auth, (req: Request, res: Response) => {
     void sse.sseHandler(req, res).catch((err: unknown) => {

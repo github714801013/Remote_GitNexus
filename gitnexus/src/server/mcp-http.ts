@@ -18,6 +18,8 @@ import type { LocalBackend } from '../mcp/local/local-backend.js';
 import { createMcpRepositoryPolicy } from '../mcp/repository-policy.js';
 import { logger } from '../core/logger.js';
 
+const bearerAuthApps = new WeakSet<Express>();
+
 /**
  * Protect serve's /api/mcp route when the shared MCP bearer token is configured.
  *
@@ -30,6 +32,7 @@ export function installServeMcpAuth(app: Express, env: NodeJS.ProcessEnv = proce
   if (!authToken) return false;
 
   app.use('/api/mcp', createAuthMiddleware(authToken));
+  bearerAuthApps.add(app);
   logger.info('Bearer authentication enabled for serve /api/mcp');
   return true;
 }
@@ -39,7 +42,11 @@ export async function mountMCPEndpoints(
   backend: LocalBackend,
 ): Promise<() => Promise<void>> {
   const repositoryPolicy = await createMcpRepositoryPolicy(backend);
-  const { handler, cleanup } = createStreamableHttpHandler(backend, { repositoryPolicy });
+  const knowledgeTools = bearerAuthApps.has(app);
+  const { handler, cleanup } = createStreamableHttpHandler(backend, {
+    repositoryPolicy,
+    knowledgeTools,
+  });
 
   app.all('/api/mcp', (req: Request, res: Response) => {
     void handler(req, res).catch((err: unknown) => {

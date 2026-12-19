@@ -53,6 +53,8 @@ For any task involving code understanding, debugging, impact analysis, or refact
 | `read_file`      | Read a source file from an indexed checkout (respects content retention) |
 | `grep`           | Search indexed source text (respects content retention)                  |
 | `refresh_index`  | Opt-in index-only refresh (`GITNEXUS_MCP_ENABLE_REFRESH=1` on local `gitnexus mcp`); absent from the default catalog and never exposed by `gitnexus serve` |
+| `repo_knowledge_read` | Read repository-shared glossary, code relationship graphs, or verification maps (manifest or one unit); Bearer-authenticated remote MCP only |
+| `repo_knowledge_write` | Publish one confirmed knowledge unit with version and SHA-256 checks; Bearer-authenticated remote MCP only |
 
 ### Side effects (mutating / publishing tools)
 
@@ -63,6 +65,7 @@ Most tools above are read-only. Treat these as mutations or publication — conf
 | `group_sync` | Usually **writes/replaces** the group's `contracts.json` (and related artifacts such as `bridge.lbug`) under `~/.gitnexus/groups/`. |
 | `rename` with `dry_run: false` | **Writes** source files using the reviewed preview `plan_token`; never apply without reviewing the preview. |
 | `refresh_index` | Opt-in only (`GITNEXUS_MCP_ENABLE_REFRESH=1` on local MCP). Default `dry_run` is **false** (writes index storage). Call `dry_run: true` first. Index-only — does not regenerate AGENTS/CLAUDE/skills. Not available via `gitnexus serve`. |
+| `repo_knowledge_write` | **Writes** one version-checked knowledge unit under `~/.gitnexus/repo-knowledge/` (or `GITNEXUS_HOME`); requires Bearer-authenticated remote MCP and an explicit client-side confirmation. |
 | CLI `analyze` / `clean` / `remove` / `wiki` | See `gitnexus-cli` — analyze writes index + generated context; clean/remove delete storage and unregister; wiki writes under index storage and may publish a public gist (`--gist` or interactive default-Yes). |
 
 ### Choose a focused response
