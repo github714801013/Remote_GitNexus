@@ -1,7 +1,7 @@
 // gitnexus/src/cli/group.ts
 import { createRequire } from 'node:module';
 import type { Command } from 'commander';
-import type { RegistryWriteOutcome } from '../core/group/sync.js';
+import type { RegistryWriteOutcome, StorageBackend } from '../core/group/sync.js';
 import type { MatchType } from '../core/group/types.js';
 import { logger } from '../core/logger.js';
 import { formatIndexStatusCell } from './group-status-format.js';
@@ -30,6 +30,63 @@ function optionalUnitInterval(raw: FlagValue, flag: string): number | undefined 
     throw new IntegerOptionError(flag, 0, `${flag} must be a number between 0 and 1`);
   }
   return n;
+}
+
+export function formatGroupSyncOutcomeLine(
+  outcome: RegistryWriteOutcome,
+  storageBackend: StorageBackend,
+  counts: { contracts: number; crossLinks: number },
+): string | null {
+  if (storageBackend === 'neo4j') {
+    // 按联合类型穷举，新增结果状态若遗漏会在编译期报错，避免静默不输出。
+    const OUTCOME_LINE: Record<RegistryWriteOutcome, string | null> = {
+      written:
+        `\nWrote Neo4j group association (${counts.contracts} contracts, ` +
+        `${counts.crossLinks} cross-links)`,
+      preserved:
+        `\nKept the previous Neo4j group association — no repo in this group could be read.` +
+        `\n  Nothing was written to Neo4j for this run. Fix the repos above and re-run.`,
+      superseded:
+        `\nDid NOT touch the Neo4j group association — no repo in this group could be read,` +
+        `\n  and this run wrote nothing. Fix the repos above and re-run.`,
+      'no-prior-registry':
+        `\nDid NOT write a Neo4j group association — no repo in this group could be read,` +
+        `\n  and there is no previous association to fall back on. Fix the repos above and re-run.`,
+      // Nothing to say: the caller asked for no write.
+      'not-attempted': null,
+    };
+    return OUTCOME_LINE[outcome];
+  }
+  // Driven by what actually happened to the file. This line used to be
+  // unconditional, so a run that deliberately preserved the previous
+  // registry still announced `Wrote contracts.json (0 contracts, 0
+  // cross-links)` — a confident false statement about persisted state, on
+  // the exact path this command exists to make legible.
+  // Exhaustive by construction: a `Record` keyed on the union means a
+  // new outcome fails the build here instead of printing nothing, which
+  // is what previously pushed a distinct state into `preserved` and made
+  // this summary false on one of the two branches it then covered.
+  const OUTCOME_LINE: Record<RegistryWriteOutcome, string | null> = {
+    written:
+      `\nWrote contracts.json (${counts.contracts} contracts, ` +
+      `${counts.crossLinks} cross-links)`,
+    preserved:
+      `\nKept the previous contracts.json — no repo in this group could be read.` +
+      `\n  Its contracts and cross-links are unchanged; only the unreadable/missing` +
+      `\n  repo lists were refreshed to describe THIS run. Fix the repos above and re-run.`,
+    superseded:
+      `\nDid NOT touch contracts.json — no repo in this group could be read, and another` +
+      `\n  sync replaced the file while this one waited for the group lock. That sync's` +
+      `\n  result stands and this run's repo lists were NOT recorded: they describe a` +
+      `\n  group state older than what is on disk. Fix the repos above and re-run.`,
+    'no-prior-registry':
+      `\nDid NOT write contracts.json — no repo in this group could be read,` +
+      `\n  and there is no previous contracts.json to fall back on. Fix the repos` +
+      `\n  above and re-run.`,
+    // Nothing to say: the caller asked for no write.
+    'not-attempted': null,
+  };
+  return OUTCOME_LINE[outcome];
 }
 
 export function registerGroupCommands(program: Command): void {
@@ -346,36 +403,12 @@ export function registerGroupCommands(program: Command): void {
           console.log(`  ${label} ${count} cross-links${confidence}`);
         }
         console.log(`  ${'unmatched:'.padEnd(10)} ${result.unmatched.length} contracts`);
-        // Driven by what actually happened to the file. This line used to be
-        // unconditional, so a run that deliberately preserved the previous
-        // registry still announced `Wrote contracts.json (0 contracts, 0
-        // cross-links)` — a confident false statement about persisted state, on
-        // the exact path this command exists to make legible.
-        // Exhaustive by construction: a `Record` keyed on the union means a
-        // new outcome fails the build here instead of printing nothing, which
-        // is what previously pushed a distinct state into `preserved` and made
-        // this summary false on one of the two branches it then covered.
-        const OUTCOME_LINE: Record<RegistryWriteOutcome, string | null> = {
-          written:
-            `\nWrote contracts.json (${result.contracts.length} contracts, ` +
-            `${result.crossLinks.length} cross-links)`,
-          preserved:
-            `\nKept the previous contracts.json — no repo in this group could be read.` +
-            `\n  Its contracts and cross-links are unchanged; only the unreadable/missing` +
-            `\n  repo lists were refreshed to describe THIS run. Fix the repos above and re-run.`,
-          superseded:
-            `\nDid NOT touch contracts.json — no repo in this group could be read, and another` +
-            `\n  sync replaced the file while this one waited for the group lock. That sync's` +
-            `\n  result stands and this run's repo lists were NOT recorded: they describe a` +
-            `\n  group state older than what is on disk. Fix the repos above and re-run.`,
-          'no-prior-registry':
-            `\nDid NOT write contracts.json — no repo in this group could be read,` +
-            `\n  and there is no previous contracts.json to fall back on. Fix the repos` +
-            `\n  above and re-run.`,
-          // Nothing to say: the caller asked for no write.
-          'not-attempted': null,
-        };
-        const line = OUTCOME_LINE[result.registryOutcome];
+        // Driven by what actually happened to the file or Neo4j association.
+        const line = formatGroupSyncOutcomeLine(
+          result.registryOutcome,
+          result.storageBackend,
+          { contracts: result.contracts.length, crossLinks: result.crossLinks.length },
+        );
         if (line) console.log(line);
       }
     });

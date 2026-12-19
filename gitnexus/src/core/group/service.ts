@@ -642,6 +642,7 @@ export class GroupService {
       // can otherwise see contract counts that disagree with this payload, with
       // nothing here explaining why the write was skipped.
       registryOutcome: result.registryOutcome,
+      storageBackend: result.storageBackend,
       // Data-quality signals surfaced from the sync run: links whose provider
       // endpoint never resolved to a graph symbol, per-repo extraction
       // failures with reasons, and operator warnings (e.g. bridge.lbug write
