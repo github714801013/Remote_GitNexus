@@ -835,7 +835,7 @@ describe('runGroupTrace', () => {
     });
   });
 
-  itLbugReopen('clamps crossDepth>1 and surfaces a note', async () => {
+  itLbugReopen('clamps crossDepth>10 and surfaces a note', async () => {
     await writeLinkedBridge(groupDir);
     const port = makePort(
       {
@@ -855,11 +855,14 @@ describe('runGroupTrace', () => {
     );
     const r = await runGroupTrace(
       { port, gitnexusDir: tmpDir },
-      { name: 'g1', from: 'checkout', to: 'getUsers', crossDepth: 4 },
+      { name: 'g1', from: 'checkout', to: 'getUsers', crossDepth: 11 },
     );
     expect(r).toMatchObject({
       status: 'ok',
-      notes: expect.arrayContaining([expect.stringContaining('Multi-hop')]),
+      notes: expect.arrayContaining([
+        expect.stringContaining('crossDepth was 11'),
+        expect.stringContaining('10'),
+      ]),
     });
   });
 

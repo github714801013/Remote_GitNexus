@@ -229,7 +229,8 @@ describe('cross-repo trace over a bridge built from an incomplete sync', () => {
     // anything.
     await writeMeta({ missingRepos: [], unreadableRepos: [OFF_PATH_REPO] });
 
-    const result = shapeOf(await run(port()));
+    // crossDepth:1 保留单跳的声明范围语义；深度 >1 时中间仓库可能落在 scope 外。
+    const result = shapeOf(await run(port(), { crossDepth: 1 }));
 
     expect(result.status).toBe('not_found');
     expect(result).not.toHaveProperty('truncated');

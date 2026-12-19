@@ -674,10 +674,10 @@ ${HOT_READ_STALENESS_NOTE}`,
         crossDepth: {
           type: 'number',
           description:
-            'Cross-repository hop depth via contract bridge (default: 1; values above server maximum are clamped)',
-          default: 1,
+            'Cross-repository hop depth via contract bridge (default: 3; max: 10; values above the maximum are clamped and reported in crossDepthWarning). Depth 1 preserves single-hop behavior; deeper values expand multiple ContractLink boundaries layer by layer.',
+          default: 3,
           minimum: 1,
-          maximum: 32,
+          maximum: 10,
         },
         relationTypes: {
           type: 'array',
@@ -1000,7 +1000,7 @@ Returns: ordered hops with file:line, and an aligned edges[] of edge type + conf
 
 Handles disambiguation: an ambiguous from/to name returns status "ambiguous" with role ("from" or "to"), ranked candidates and totalCandidates — the TRUE match count, not candidates[].length — plus candidatesTruncated:true and a "(showing M)" suffix on message when candidates[] is the shorter window. Re-call with from_uid/to_uid.
 
-CROSS-REPO (experimental): pass repo as "@groupName" to trace across repositories in a group. When from/to live in different member repos, the trace stitches the two repo-local segments across a single ContractLink boundary (e.g. an HTTP consumer→provider link), clamped to one crossing. The result adds crossings[] (the bridged contract with matchType/confidence), tags each hop with its member repo, and a notes[] channel for degraded states. The boundary hop is reported with edge type CONTRACT_LINK. Pass pdg:true to also attach the intra-procedural data-flow (REACHING_DEF) for boundary-adjacent segments when those repos were indexed with --pdg; absent a PDG layer it degrades to call-level hops with a note.
+CROSS-REPO (experimental): pass repo as "@groupName" to trace across repositories in a group. When from/to live in different member repos, the trace stitches the repo-local segments across ContractLink boundaries (e.g. an HTTP consumer→provider link); multi-hop trace follows directed crossings up to crossDepth boundaries (default 3, max 10). The result adds crossings[] in path order (the bridged contracts with matchType/confidence/serviceName), tags each hop with its member repo, and a notes[] channel for degraded states. Each boundary hop is reported with edge type CONTRACT_LINK. Pass pdg:true to also attach the intra-procedural data-flow (REACHING_DEF) for boundary-adjacent segments when those repos were indexed with --pdg; absent a PDG layer it degrades to call-level hops with a note.
 
 DESTINATION TRACE (cross-repo): for an "@groupName" trace, OMIT to/to_uid/to_file to trace 'from' to wherever its outgoing HTTP call lands. The result ends at the provider endpoint (reported by route + file even when the handler is an anonymous function with no nameable symbol). This is the way to follow a client call to a backend handler you cannot name.`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
@@ -1049,10 +1049,10 @@ DESTINATION TRACE (cross-repo): for an "@groupName" trace, OMIT to/to_uid/to_fil
         crossDepth: {
           type: 'number',
           description:
-            'Cross-repo only: number of ContractLink boundaries to cross. Only 1 is supported today (multi-hop deferred); a direct caller that passes a higher value gets it clamped to 1 with a notes[] entry.',
-          default: 1,
+            'Cross-repo only: number of ContractLink boundaries to cross (default: 3; max: 10; values above the maximum are clamped with a notes[] entry). Set 1 for single-hop compatibility.',
+          default: 3,
           minimum: 1,
-          maximum: 1,
+          maximum: 10,
         },
         limit: {
           type: 'number',

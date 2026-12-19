@@ -322,6 +322,25 @@ describe('GITNEXUS_TOOLS', () => {
     expect(traceTool.description).toContain('crossings');
   });
 
+  it('impact/trace 的 crossDepth 声明默认 3、最大 10 并说明多跳', () => {
+    const typeProps = (name: string) =>
+      GITNEXUS_TOOLS.find((t) => t.name === name)!.inputSchema.properties as Record<
+        string,
+        { type?: string; default?: unknown; minimum?: number; maximum?: number; description?: string }
+      >;
+    for (const name of ['impact', 'trace']) {
+      const crossDepth = typeProps(name).crossDepth;
+      expect(crossDepth).toMatchObject({ type: 'number', default: 3, minimum: 1, maximum: 10 });
+      expect(crossDepth.description).toMatch(/default[^0-9]*3/i);
+      expect(crossDepth.description).toMatch(/max[^0-9]*10/i);
+    }
+    const traceDescription = GITNEXUS_TOOLS.find((t) => t.name === 'trace')!.description;
+    expect(traceDescription).not.toMatch(/clamped to one crossing/i);
+    expect(traceDescription).toMatch(/multi-hop/i);
+    expect(traceDescription).toMatch(/default 3/i);
+    expect(traceDescription).toMatch(/max 10/i);
+  });
+
   it('detect_changes tool has no required parameters', () => {
     const detectTool = GITNEXUS_TOOLS.find((t) => t.name === 'detect_changes')!;
     expect(detectTool.inputSchema.required).toEqual([]);

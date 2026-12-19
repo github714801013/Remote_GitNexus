@@ -8,10 +8,10 @@
  * REACHING_DEF data-flow.
  *
  * Design notes:
- *  - The crossing is a single bridge hop joined on `symbolUid` (the symbol node
- *    id is the same value the bridge stores as `Contract.symbolUid`). This
- *    mirrors `cross-impact.ts` and is clamped to one boundary
- *    (`MAX_SUPPORTED_CROSS_DEPTH`); multi-hop is deferred.
+ *  - Crossings are bridge hops joined on `symbolUid` (the symbol node id is the
+ *    same value the bridge stores as `Contract.symbolUid`). Multi-hop follows
+ *    directed consumer→provider ContractLinks up to `crossDepth` boundaries
+ *    (default 3, max 10), with a visited-edge set to terminate cycles.
  *  - All trace-specific bridge Cypher lives in THIS module (mirroring the
  *    "all bridge Cypher for this feature lives here" convention in
  *    cross-impact.ts). The trace needs BOTH endpoints of a crossing to stitch a
@@ -28,9 +28,9 @@ import { GroupNotFoundError } from './config-parser.js';
 import { getGroupDir } from './storage.js';
 import {
   bridgeProvenanceUnknown,
+  clampCrossDepth,
   crossRepoCompleteness,
   ensureBridgeReady,
-  MAX_SUPPORTED_CROSS_DEPTH,
 } from './cross-impact.js';
 import type { CrossRepoCompleteness } from './completeness.js';
 import { truncationFields } from './completeness.js';
@@ -183,9 +183,9 @@ export const TRACE_NOTES = {
     'No ContractLink connects the two endpoints across repos — the call chain ' +
     'likely crosses a boundary the group bridge has not linked. Run group_sync, ' +
     'or check that both sides of the contract were extracted.',
-  crossDepthClamped:
-    `Multi-hop cross-boundary trace is not implemented yet; using a single ` +
-    `boundary crossing (crossDepth ${MAX_SUPPORTED_CROSS_DEPTH}).`,
+  depthTruncated: (depth: number): string =>
+    `Stopped at crossDepth ${depth}: more ContractLink boundary edges continue beyond ` +
+    `this depth (truncated: true).`,
   noLocalPath: (repo: string): string =>
     `No directed CALLS/HAS_METHOD path within ${repo} for the resolved endpoints.`,
   noPdgLayer: (repo: string): string => `No PDG layer in ${repo}; call-level hops only.`,
@@ -314,11 +314,11 @@ function asLocalTrace(raw: unknown): LocalTraceShape | null {
   };
 }
 
-// ── Bridge pair query (trace-specific; keeps BOTH endpoints) ──────────────
+// ── Bridge outgoing query (trace-specific; keeps BOTH endpoints) ──────────
 
 /**
- * Cap on ContractLinks attempted between one repo pair. Each crossing can cost
- * up to two trace BFS queries, so an unbounded `bridge.lbug` (a repo pair that
+ * Cap on ContractLinks attempted per outgoing repo. Each crossing can cost
+ * up to two trace BFS queries, so an unbounded `bridge.lbug` (a repo that
  * shares many contracts) would otherwise drive an unbounded fan-out. Crossings
  * are confidence-sorted, so the cap keeps the strongest candidates; exceeding it
  * is surfaced via a note (no silent truncation). Generous because the per-unique
@@ -329,28 +329,11 @@ const MAX_CROSSINGS_TO_TRY = 50;
 // ORDER BY + LIMIT in the query so the cap keeps the highest-confidence
 // crossings (LadybugDB has no rel-property index; this is the bound). One extra
 // row (`+ 1`) lets the caller detect — and surface — truncation.
-const CY_CROSSINGS_BETWEEN = `
-MATCH (consumer:Contract)-[l:ContractLink]->(provider:Contract)
-WHERE consumer.repo = $fromRepo
-  AND provider.repo = $toRepo
-  AND consumer.role = 'consumer'
-  AND provider.role = 'provider'
-RETURN consumer.symbolUid AS consumerUid,
-       provider.symbolUid AS providerUid,
-       consumer.filePath AS consumerFile,
-       provider.filePath AS providerFile,
-       l.matchType AS matchType,
-       l.confidence AS confidence,
-       l.contractId AS contractId,
-       consumer.type AS contractType,
-       l.serviceName AS serviceName
-ORDER BY l.confidence DESC, contractId, consumerUid, providerUid
-LIMIT ${MAX_CROSSINGS_TO_TRY + 1}
-`;
-
-// Destination trace: every ContractLink leaving a consumer repo, to ANY provider
-// repo. Returns the provider's repo + symbol name so the endpoint can be reported
-// even when it has no resolved symbolUid (an anonymous handler).
+//
+// Every ContractLink leaving a consumer repo, to ANY provider repo. Returns the
+// provider's repo + symbol name so the endpoint can be reported even when it has
+// no resolved symbolUid (an anonymous handler), and so multi-hop trace can use
+// the same outgoing-edge query from each hop's repo.
 const CY_CROSSINGS_FROM = `
 MATCH (consumer:Contract)-[l:ContractLink]->(provider:Contract)
 WHERE consumer.repo = $fromRepo
@@ -380,38 +363,10 @@ interface CrossingRow {
   confidence: number;
   contractId: string;
   contractType: string;
-  /** Populated only by the destination query (CY_CROSSINGS_FROM). */
+  /** Populated by the outgoing query (CY_CROSSINGS_FROM). */
   providerRepo?: string;
   providerName?: string;
   serviceName?: string;
-}
-
-function rowToCrossing(r: Record<string, unknown>): CrossingRow | null {
-  const consumerFile = String(r.consumerFile ?? r[2] ?? '');
-  const providerFile = String(r.providerFile ?? r[3] ?? '');
-  // A crossing is usable if EITHER endpoint can be anchored — by a resolved
-  // symbolUid (gRPC/manifest/named) OR, when the uid is empty (HTTP and other
-  // source-scan contracts hardcode symbolUid:''), by the contract's file so the
-  // file-level boundary fallback in stitchCrossRepo can still connect it. Drop
-  // only crossings that have neither a uid nor a file on a side.
-  const consumerUid = String(r.consumerUid ?? r[0] ?? '');
-  const providerUid = String(r.providerUid ?? r[1] ?? '');
-  if (!consumerUid && !consumerFile) return null;
-  if (!providerUid && !providerFile) return null;
-  const rawServiceName =
-    r.serviceName !== undefined ? r.serviceName : r[8] !== undefined ? r[8] : '';
-  const serviceName = rawServiceName === null ? '' : String(rawServiceName);
-  return {
-    consumerUid,
-    providerUid,
-    consumerFile,
-    providerFile,
-    matchType: String(r.matchType ?? r[4] ?? 'exact'),
-    confidence: Number(r.confidence ?? r[5] ?? 0),
-    contractId: String(r.contractId ?? r[6] ?? ''),
-    contractType: String(r.contractType ?? r[7] ?? 'custom'),
-    ...(serviceName ? { serviceName } : {}),
-  };
 }
 
 /**
@@ -440,28 +395,9 @@ function capCrossings(all: CrossingRow[]): { crossings: CrossingRow[]; truncated
   };
 }
 
-async function listCrossingsBetween(
-  handle: BridgeHandle,
-  fromRepo: string,
-  toRepo: string,
-): Promise<{ crossings: CrossingRow[]; truncated: boolean }> {
-  const rows = await queryBridge<Record<string, unknown>>(handle, CY_CROSSINGS_BETWEEN, {
-    fromRepo,
-    toRepo,
-  });
-  const all: CrossingRow[] = [];
-  for (const raw of rows) {
-    const c = rowToCrossing(raw);
-    if (c) all.push(c);
-  }
-  return capCrossings(all);
-}
-
 function destRowToCrossing(r: Record<string, unknown>): CrossingRow | null {
   const consumerUid = String(r.consumerUid ?? r[0] ?? '');
   const consumerFile = String(r.consumerFile ?? r[2] ?? '');
-  // Only the consumer side must be anchorable here — the provider endpoint is
-  // reported (by name/file), not traced into, so an empty provider uid is fine.
   if (!consumerUid && !consumerFile) return null;
   const rawServiceName =
     r.serviceName !== undefined ? r.serviceName : r[10] !== undefined ? r[10] : '';
@@ -682,8 +618,10 @@ interface ParsedTraceParams {
   includeTests: boolean;
   pdg: boolean;
   pdgLimit: number;
-  /** True when the caller asked for a deeper crossDepth than is supported. */
-  crossDepthClamped: boolean;
+  /** 本次跨仓追踪允许展开的最大 ContractLink 边界数。 */
+  crossDepth: number;
+  /** crossDepth 被钳制时的告警文本。 */
+  crossDepthWarning?: string;
   /**
    * True when no `to`/`to_uid`/`to_file` was given: a *destination* trace that
    * follows `from`'s outgoing HTTP call across the bridge and reports where it
@@ -716,10 +654,7 @@ function parseTraceParams(
     typeof params.maxDepth === 'number' && params.maxDepth > 0 ? params.maxDepth : undefined;
   const rawLimit =
     typeof params.limit === 'number' && params.limit > 0 ? params.limit : DEFAULT_PDG_FLOW_LIMIT;
-  const crossDepthClamped =
-    typeof params.crossDepth === 'number' &&
-    Number.isFinite(params.crossDepth) &&
-    Math.floor(params.crossDepth) > MAX_SUPPORTED_CROSS_DEPTH;
+  const { depth: crossDepth, warning: crossDepthWarning } = clampCrossDepth(params.crossDepth);
   return {
     ok: true,
     parsed: {
@@ -734,7 +669,8 @@ function parseTraceParams(
       includeTests: Boolean(params.includeTests),
       pdg: params.pdg === true,
       pdgLimit: Math.min(rawLimit, MAX_PDG_FLOW_LIMIT),
-      crossDepthClamped,
+      crossDepth,
+      crossDepthWarning,
       destination,
     },
   };
@@ -856,11 +792,22 @@ export async function runGroupTrace(
   }
   const fromEp = fromRes.outcome.endpoint;
 
+  const memberByRepo = new Map<string, MemberHandle>(
+    members.map((m): [string, MemberHandle] => [m.repoPath, m]),
+  );
+
   // Destination trace: no `to` was given → follow `from`'s outgoing HTTP call
   // across the bridge and report where it lands. This is the only way to reach
   // a handler that has no nameable symbol (an inline anonymous route handler).
   if (p.destination) {
-    return stitchToDestination(deps, p, fromEp, groupDir, degradedNotes(fromRes.degraded));
+    return stitchToDestination(
+      deps,
+      p,
+      fromEp,
+      groupDir,
+      degradedNotes(fromRes.degraded),
+      memberByRepo,
+    );
   }
 
   const toRes = await resolveAcrossMembers(deps.port, members, {
@@ -901,8 +848,8 @@ export async function runGroupTrace(
     return stitchSameRepo(deps.port, p, fromEp, toEp, notes);
   }
 
-  // Different repos → cross one ContractLink boundary.
-  return stitchCrossRepo(deps, p, fromEp, toEp, groupDir, notes);
+  // Different repos → cross one or more ContractLink boundaries.
+  return stitchCrossRepo(deps, p, fromEp, toEp, groupDir, notes, memberByRepo);
 }
 
 async function stitchSameRepo(
@@ -951,6 +898,47 @@ async function stitchSameRepo(
   };
 }
 
+interface SpecHop {
+  crossing: CrossingRow;
+  sourceRepo: string;
+  sourceMember: MemberHandle;
+  segment: LocalTraceShape;
+  consumerUid: string;
+  providerRepo: string;
+  providerMember: MemberHandle;
+  providerUid: string;
+}
+
+interface SpecState {
+  repoPath: string;
+  member: MemberHandle;
+  anchorUid: string;
+  anchorFile: string;
+  hops: SpecHop[];
+  depth: number;
+  fileFallback: boolean;
+}
+
+function segEdges(seg: LocalTraceShape): TraceEdge[] {
+  return (seg.edges ?? []).map((e) => ({ relType: e.relType, confidence: e.confidence }));
+}
+
+function toBridgeCrossing(
+  fromRepo: string,
+  toRepo: string,
+  crossing: CrossingRow,
+): BridgeCrossing {
+  return {
+    fromRepo,
+    toRepo,
+    contractId: crossing.contractId,
+    contractType: crossing.contractType,
+    matchType: crossing.matchType,
+    confidence: crossing.confidence,
+    ...(crossing.serviceName ? { serviceName: crossing.serviceName } : {}),
+  };
+}
+
 async function stitchCrossRepo(
   deps: RunGroupTraceDeps,
   p: ParsedTraceParams,
@@ -958,6 +946,7 @@ async function stitchCrossRepo(
   toEp: ResolvedEndpoint,
   groupDir: string,
   notes: string[],
+  memberByRepo: Map<string, MemberHandle>,
 ): Promise<GroupTraceResult> {
   const bridgePrep = await ensureBridgeReady(groupDir);
   if ('error' in bridgePrep) {
@@ -965,40 +954,133 @@ async function stitchCrossRepo(
   }
   const handle = bridgePrep.handle;
 
-  if (p.crossDepthClamped) notes.push(TRACE_NOTES.crossDepthClamped);
+  if (p.crossDepthWarning) notes.push(p.crossDepthWarning);
   if (p.pdg) notes.push(TRACE_NOTES.pdgRequested);
 
   try {
     // Inside the `try`, like `runGroupImpact`'s equivalent: the lease taken by
     // `ensureBridgeReady` is released by this block's `finally` and nowhere
-    // else, so anything computed between the lease and the `try` is work whose
-    // every throw would strand a refcount the cached handle never gets back.
+    // else.
     //
-    // Declared scope = the two endpoint repos. Whether either of them is a repo
-    // this bridge could not read decides whether "no ContractLink connects
-    // them" is a verdict or a floor.
+    // 单跳只声明 from/to 两仓；crossDepth>1 时中间仓库可以位于两者之间，
+    // 因此需要按全部仓库评估完整性。
     const bridge = bridgeCompletenessFor(
       bridgePrep.meta,
-      // `repoInSubgroup(..., exact)` rather than `===`: it normalizes separators
-      // and strips trailing slashes, which bare equality does not, so the same
-      // group.yaml spelling cannot be in scope for impact and out of scope here.
-      (repoPath) =>
-        repoInSubgroup(repoPath, fromEp.member.repoPath, true) ||
-        repoInSubgroup(repoPath, toEp.member.repoPath, true),
+      p.crossDepth > 1
+        ? () => true
+        : (repoPath) =>
+            repoInSubgroup(repoPath, fromEp.member.repoPath, true) ||
+            repoInSubgroup(repoPath, toEp.member.repoPath, true),
     );
-    const { crossings, truncated: crossingsTruncated } = await listCrossingsBetween(
-      handle,
-      fromEp.member.repoPath,
-      toEp.member.repoPath,
-    );
-    if (crossings.length === 0) {
+
+    const outgoingCache = new Map<string, { crossings: CrossingRow[]; truncated: boolean }>();
+    let crossingsTruncated = false;
+    let cappedNoted = false;
+    const getOutgoing = async (repoPath: string) => {
+      let cached = outgoingCache.get(repoPath);
+      if (!cached) {
+        cached = await listCrossingsFrom(handle, repoPath);
+        outgoingCache.set(repoPath, cached);
+        if (cached.truncated) crossingsTruncated = true;
+      }
+      if (cached.truncated && !cappedNoted) {
+        notes.push(TRACE_NOTES.crossingsCapped(MAX_CROSSINGS_TO_TRY));
+        cappedNoted = true;
+      }
+      return cached;
+    };
+
+    const traceCache = new Map<string, LocalTraceShape | null>();
+    const traceCached = async (
+      member: MemberHandle,
+      fromUid: string,
+      toUid: string,
+    ): Promise<LocalTraceShape | null> => {
+      const key = `${member.repoPath}\0${fromUid}\0${toUid}`;
+      if (traceCache.has(key)) return traceCache.get(key)!;
+      const raw = await deps.port.trace!(member.handle, {
+        from_uid: fromUid,
+        to_uid: toUid,
+        maxDepth: p.maxDepth,
+        includeTests: p.includeTests,
+      });
+      const seg = asLocalTrace(raw);
+      const r = seg && seg.status === 'ok' ? seg : null;
+      traceCache.set(key, r);
+      return r;
+    };
+
+    const buildOk = async (
+      state: SpecState,
+      finalSeg: LocalTraceShape,
+    ): Promise<GroupTraceOkResult> => {
+      const hopsOut: TraceHop[] = [];
+      const edgesOut: TraceEdge[] = [];
+      const crossingsOut: BridgeCrossing[] = [];
+
+      for (const h of state.hops) {
+        hopsOut.push(...tagHops(h.segment.hops, h.sourceRepo));
+        edgesOut.push(...segEdges(h.segment));
+        edgesOut.push({ relType: 'CONTRACT_LINK', confidence: h.crossing.confidence });
+        crossingsOut.push(toBridgeCrossing(h.sourceRepo, h.providerRepo, h.crossing));
+      }
+      hopsOut.push(...tagHops(finalSeg.hops, toEp.member.repoPath));
+      edgesOut.push(...segEdges(finalSeg));
+
+      if (state.fileFallback) notes.push(TRACE_NOTES.fileBoundaryFallback);
+
+      const dataFlow: SegmentDataFlow[] = [];
+      if (p.pdg) {
+        for (let i = 0; i < state.hops.length; i += 1) {
+          const h = state.hops[i]!;
+          const consumerHops = tagHops(h.segment.hops, h.sourceRepo);
+          const dfConsumer = await enrichSegment(
+            deps.port,
+            h.sourceMember,
+            h.consumerUid,
+            consumerNameFromHops(consumerHops, h.consumerUid),
+            p.pdgLimit,
+            notes,
+          );
+          if (dfConsumer) dataFlow.push(dfConsumer);
+
+          const providerSeg =
+            i + 1 < state.hops.length ? state.hops[i + 1]!.segment : finalSeg;
+          const providerHops = tagHops(providerSeg.hops, h.providerRepo);
+          const dfProvider = await enrichSegment(
+            deps.port,
+            h.providerMember,
+            h.providerUid,
+            providerNameFromHops(providerHops),
+            p.pdgLimit,
+            notes,
+          );
+          if (dfProvider) dataFlow.push(dfProvider);
+        }
+      }
+
+      return {
+        status: 'ok',
+        group: p.name,
+        from: endpointFrom(fromEp),
+        to: endpointFrom(toEp),
+        crossings: crossingsOut,
+        hopCount: edgesOut.length,
+        hops: hopsOut,
+        edges: edgesOut,
+        // 找到路径时不得把 crossing cap 折叠进成功结果（保持既有语义）。
+        ...traceCompleteness(bridge, false),
+        notes,
+        ...(dataFlow.length > 0 ? { dataFlow } : {}),
+      };
+    };
+
+    const rootOutgoing = await getOutgoing(fromEp.member.repoPath);
+    if (rootOutgoing.crossings.length === 0) {
       notes.push(TRACE_NOTES.noBridgeLink);
       return {
         status: 'not_found',
         group: p.name,
-        // No crossings at all is exactly the answer a bridge that never held an
-        // endpoint's repo produces, so it is the one that most needs the floor
-        // marker. (Nothing was capped: there were zero rows to cap.)
         ...traceCompleteness(bridge, false),
         notes,
         suggestion:
@@ -1006,161 +1088,166 @@ async function stitchCrossRepo(
           'Run group_sync, or trace within a single repo.',
       };
     }
-    if (crossingsTruncated) notes.push(TRACE_NOTES.crossingsCapped(MAX_CROSSINGS_TO_TRY));
 
-    // Per-endpoint trace memoization: many crossings can share one consumer
-    // (a client call linked to several providers) or one provider, and the
-    // home-repo segment depends ONLY on the consumer uid (from is fixed) while
-    // the target-repo segment depends ONLY on the provider uid (to is fixed).
-    // Cache each unique-endpoint trace so the fan-out is bounded by the number
-    // of distinct endpoints, not the number of crossings. `undefined` = not yet
-    // attempted; `null` = attempted and did not connect.
-    const segACache = new Map<string, LocalTraceShape | null>();
-    const segBCache = new Map<string, LocalTraceShape | null>();
+    // 访问集合：按 (fromRepo, contractId, toRepo, providerSymbolUid) 去重防环。
+    const visitedKeys = new Set<string>();
+    const frontierStates: SpecState[] = [];
 
-    const traceFromTo = async (
-      handleToUse: GroupRepoHandle,
-      fromUid: string,
-      toUid: string,
-    ): Promise<LocalTraceShape | null> => {
-      const raw = await deps.port.trace!(handleToUse, {
-        from_uid: fromUid,
-        to_uid: toUid,
-        maxDepth: p.maxDepth,
-        includeTests: p.includeTests,
-      });
-      const seg = asLocalTrace(raw);
-      return seg && seg.status === 'ok' ? seg : null;
-    };
+    let currentLayer: SpecState[] = [
+      {
+        repoPath: fromEp.member.repoPath,
+        member: fromEp.member,
+        anchorUid: fromEp.symbol.id,
+        anchorFile: fromEp.symbol.filePath,
+        hops: [],
+        depth: 0,
+        fileFallback: false,
+      },
+    ];
 
-    // Single boundary crossing (MAX_SUPPORTED_CROSS_DEPTH). Try crossings in
-    // confidence order; the first one whose two segments both connect wins.
-    let usedFileFallback = false;
-    for (const crossing of crossings) {
-      // Anchor each boundary to a usable symbol id. Prefer the resolved
-      // symbolUid; when it is empty (HTTP and other source-scan contracts
-      // hardcode symbolUid:''), fall back to the trace endpoint itself when it
-      // lives in the contract's file — the common "trace from the calling
-      // function to the handler function" case. A side we can anchor on neither
-      // a uid nor the file is skipped.
-      let consumerUid = crossing.consumerUid;
-      let consumerViaFile = false;
-      if (!consumerUid && sameFile(fromEp.symbol.filePath, crossing.consumerFile)) {
-        consumerUid = fromEp.symbol.id;
-        consumerViaFile = true;
-      }
-      if (!consumerUid) continue;
+    while (currentLayer.length > 0) {
+      const nextLayer: SpecState[] = [];
 
-      let providerUid = crossing.providerUid;
-      let providerViaFile = false;
-      if (!providerUid && sameFile(toEp.symbol.filePath, crossing.providerFile)) {
-        providerUid = toEp.symbol.id;
-        providerViaFile = true;
-      }
-      if (!providerUid) continue;
+      for (const state of currentLayer) {
+        if (state.depth >= p.crossDepth) {
+          frontierStates.push(state);
+          continue;
+        }
+        const { crossings } = await getOutgoing(state.repoPath);
 
-      let segA = segACache.get(consumerUid);
-      if (segA === undefined) {
-        segA = await traceFromTo(fromEp.member.handle, fromEp.symbol.id, consumerUid);
-        segACache.set(consumerUid, segA);
-      }
-      if (!segA) continue;
+        for (const crossing of crossings) {
+          const providerRepo = crossing.providerRepo ?? '';
+          if (!providerRepo) continue;
 
-      let segB = segBCache.get(providerUid);
-      if (segB === undefined) {
-        segB = await traceFromTo(toEp.member.handle, providerUid, toEp.symbol.id);
-        segBCache.set(providerUid, segB);
-      }
-      if (!segB) continue;
+          const key = `${state.repoPath}\0${crossing.contractId}\0${providerRepo}\0${crossing.providerUid ?? ''}`;
+          if (visitedKeys.has(key)) continue;
 
-      usedFileFallback = consumerViaFile || providerViaFile;
+          let consumerUid = crossing.consumerUid;
+          let consumerViaFile = false;
+          if (!consumerUid) {
+            if (!sameFile(state.anchorFile, crossing.consumerFile)) continue;
+            consumerUid = state.anchorUid;
+            consumerViaFile = true;
+          }
+          const segA = await traceCached(state.member, state.anchorUid, consumerUid);
+          if (!segA) continue;
 
-      // Found a connecting crossing. Build the stitched path.
-      const hopsA = tagHops(segA.hops, fromEp.member.repoPath);
-      const hopsB = tagHops(segB.hops, toEp.member.repoPath);
-      const edgesA: TraceEdge[] = (segA.edges ?? []).map((e) => ({
-        relType: e.relType,
-        confidence: e.confidence,
-      }));
-      const edgesB: TraceEdge[] = (segB.edges ?? []).map((e) => ({
-        relType: e.relType,
-        confidence: e.confidence,
-      }));
-      const boundaryEdge: TraceEdge = { relType: 'CONTRACT_LINK', confidence: crossing.confidence };
+          let providerUid = crossing.providerUid;
+          let providerViaFile = false;
+          if (!providerUid) {
+            if (
+              providerRepo === toEp.member.repoPath &&
+              sameFile(toEp.symbol.filePath, crossing.providerFile)
+            ) {
+              providerUid = toEp.symbol.id;
+              providerViaFile = true;
+            } else {
+              continue;
+            }
+          }
+          let providerMember = memberByRepo.get(providerRepo);
+          if (!providerMember && providerRepo === toEp.member.repoPath) {
+            providerMember = toEp.member;
+          }
+          if (!providerMember) continue;
 
-      const bridgeCrossing: BridgeCrossing = {
-        fromRepo: fromEp.member.repoPath,
-        toRepo: toEp.member.repoPath,
-        contractId: crossing.contractId,
-        contractType: crossing.contractType,
-        matchType: crossing.matchType,
-        confidence: crossing.confidence,
-        ...(crossing.serviceName ? { serviceName: crossing.serviceName } : {}),
-      };
+          visitedKeys.add(key);
+          const hop: SpecHop = {
+            crossing,
+            sourceRepo: state.repoPath,
+            sourceMember: state.member,
+            segment: segA,
+            consumerUid,
+            providerRepo,
+            providerMember,
+            providerUid,
+          };
+          const child: SpecState = {
+            repoPath: providerRepo,
+            member: providerMember,
+            anchorUid: providerUid,
+            anchorFile: providerViaFile ? toEp.symbol.filePath : crossing.providerFile,
+            hops: [...state.hops, hop],
+            depth: state.depth + 1,
+            fileFallback: state.fileFallback || consumerViaFile || providerViaFile,
+          };
 
-      if (usedFileFallback) notes.push(TRACE_NOTES.fileBoundaryFallback);
+          if (providerRepo === toEp.member.repoPath) {
+            const segB = await traceCached(providerMember, providerUid, toEp.symbol.id);
+            if (segB) return buildOk(child, segB);
+            if (child.depth >= p.crossDepth) frontierStates.push(child);
+            else nextLayer.push(child);
+            continue;
+          }
 
-      // PDG enrichment (opt-in): anchor on the RESOLVED boundary uids (which,
-      // under the file fallback, are the trace endpoints themselves).
-      const dataFlow: SegmentDataFlow[] = [];
-      if (p.pdg) {
-        const dfA = await enrichSegment(
-          deps.port,
-          fromEp.member,
-          consumerUid,
-          consumerNameFromHops(hopsA, consumerUid),
-          p.pdgLimit,
-          notes,
-        );
-        if (dfA) dataFlow.push(dfA);
-        const dfB = await enrichSegment(
-          deps.port,
-          toEp.member,
-          providerUid,
-          providerNameFromHops(hopsB),
-          p.pdgLimit,
-          notes,
-        );
-        if (dfB) dataFlow.push(dfB);
+          if (child.depth >= p.crossDepth) frontierStates.push(child);
+          else nextLayer.push(child);
+        }
       }
 
-      const edges = [...edgesA, boundaryEdge, ...edgesB];
-      const result: GroupTraceOkResult = {
-        status: 'ok',
-        group: p.name,
-        from: endpointFrom(fromEp),
-        to: endpointFrom(toEp),
-        crossings: [bridgeCrossing],
-        hopCount: edges.length,
-        hops: [...hopsA, ...hopsB],
-        edges,
-        // A found path is still an answer from this bridge: if its provenance is
-        // unknown, or an endpoint's repo never made it in, the path may be stale
-        // and it is certainly not the only one. An incompleteness channel that
-        // fires only on the empty answer teaches an agent that a non-empty one
-        // is always complete. The crossing cap is NOT folded in here — a path
-        // that connected is not a capped search — so this site passes `false`.
-        ...traceCompleteness(bridge, false),
-        notes,
-        ...(dataFlow.length > 0 ? { dataFlow } : {}),
-      };
-      return result;
+      currentLayer = nextLayer;
     }
 
-    // Crossings exist but none connected both segments. If the crossing cap was
-    // hit, this is NOT authoritative — a connecting link may rank beyond the cap.
+    // 达到深度上限的边界状态若仍有可继续的有效出边，则 not_found 只是下界。
+    const hasUsableTargetOutgoing = async (state: SpecState): Promise<boolean> => {
+      const { crossings } = await getOutgoing(state.repoPath);
+      for (const crossing of crossings) {
+        const providerRepo = crossing.providerRepo ?? '';
+        if (!providerRepo) continue;
+        const key = `${state.repoPath}\0${crossing.contractId}\0${providerRepo}\0${crossing.providerUid ?? ''}`;
+        if (visitedKeys.has(key)) continue;
+        let consumerUid = crossing.consumerUid;
+        if (!consumerUid) {
+          if (!sameFile(state.anchorFile, crossing.consumerFile)) continue;
+          consumerUid = state.anchorUid;
+        }
+        const segA = await traceCached(state.member, state.anchorUid, consumerUid);
+        if (!segA) continue;
+        let providerUid = crossing.providerUid;
+        if (!providerUid) {
+          if (
+            !(
+              providerRepo === toEp.member.repoPath &&
+              sameFile(toEp.symbol.filePath, crossing.providerFile)
+            )
+          ) {
+            continue;
+          }
+          providerUid = toEp.symbol.id;
+        }
+        if (!providerUid) continue;
+        if (!memberByRepo.has(providerRepo) && providerRepo !== toEp.member.repoPath) continue;
+        return true;
+      }
+      return false;
+    };
+
+    let depthTruncated = false;
+    for (const state of frontierStates) {
+      if (await hasUsableTargetOutgoing(state)) {
+        depthTruncated = true;
+        break;
+      }
+    }
+
     notes.push(TRACE_NOTES.noBridgeLink);
+    if (depthTruncated) notes.push(TRACE_NOTES.depthTruncated(p.crossDepth));
+
+    const runtimeTruncated = depthTruncated || crossingsTruncated;
     return {
       status: 'not_found',
       group: p.name,
-      ...traceCompleteness(bridge, crossingsTruncated),
+      ...traceCompleteness(bridge, runtimeTruncated),
       notes,
       suggestion: crossingsTruncated
         ? `No connecting crossing among the ${MAX_CROSSINGS_TO_TRY} highest-confidence ` +
           'ContractLinks tried, but more exist (truncated:true) — narrow with from_uid/to_uid, ' +
           'or a higher maxDepth, before concluding no path exists.'
-        : 'A ContractLink exists between the repos, but no local path reaches the consumer ' +
-          'call site or leaves the provider handler. Try a higher maxDepth.',
+        : depthTruncated
+          ? `No path found within crossDepth ${p.crossDepth} ContractLink boundaries; raise ` +
+            'crossDepth (max 10) before concluding no path exists.'
+          : 'A ContractLink exists between the repos, but no local path reaches the consumer ' +
+            'call site or leaves the provider handler. Try a higher maxDepth.',
     };
   } finally {
     await closeBridgeDb(handle);
@@ -1200,10 +1287,37 @@ function providerLabel(
     : { label: providerName, anon: false };
 }
 
+interface DestHop {
+  crossing: CrossingRow;
+  sourceRepo: string;
+  segment: LocalTraceShape;
+}
+
+interface DestState {
+  repoPath: string;
+  member: MemberHandle;
+  anchorUid: string;
+  anchorFile: string;
+  hops: DestHop[];
+  depth: number;
+  visited: Set<string>;
+  fileLevel: boolean;
+}
+
+interface DestTerminal {
+  hops: DestHop[];
+  fileLevel: boolean;
+  providerRepo: string;
+  crossing: CrossingRow;
+  label: string;
+  anon: boolean;
+}
+
 /**
  * Destination trace: no `to` was given. Follow `from`'s outgoing HTTP call across
- * the bridge and report the provider endpoint it lands on — by route + file when
- * the handler is anonymous (the only way to reach a handler with no symbol).
+ * the bridge, hop by hop (up to crossDepth directed ContractLink boundaries),
+ * and report the provider endpoint it lands on — by route + file when the
+ * handler is anonymous (the only way to reach a handler with no symbol).
  */
 async function stitchToDestination(
   deps: RunGroupTraceDeps,
@@ -1211,6 +1325,7 @@ async function stitchToDestination(
   fromEp: ResolvedEndpoint,
   groupDir: string,
   degradedNoteList: string[],
+  memberByRepo: Map<string, MemberHandle>,
 ): Promise<GroupTraceResult> {
   const bridgePrep = await ensureBridgeReady(groupDir);
   if ('error' in bridgePrep) {
@@ -1221,17 +1336,53 @@ async function stitchToDestination(
   // them — a successful destination trace can still be incomplete if a member
   // repo could not be queried.
   const notes: string[] = [...degradedNoteList];
-  if (p.crossDepthClamped) notes.push(TRACE_NOTES.crossDepthClamped);
+  if (p.crossDepthWarning) notes.push(p.crossDepthWarning);
 
   try {
     // Inside the `try` for the lease reason above `stitchCrossRepo`'s copy. A
     // destination trace declares NO `to`: the call may land in any member, so
-    // every repo is in the query's scope and no incomplete one can be filtered
-    // out. An unreadable provider repo is precisely how "no outgoing
-    // ContractLink leaves this repo" becomes a wrong answer, not an empty one.
+    // every repo is in the query's scope.
     const bridge = bridgeCompletenessFor(bridgePrep.meta, () => true);
-    const { crossings, truncated } = await listCrossingsFrom(handle, fromEp.member.repoPath);
-    if (crossings.length === 0) {
+
+    const outgoingCache = new Map<string, { crossings: CrossingRow[]; truncated: boolean }>();
+    let crossingsTruncated = false;
+    let cappedNoted = false;
+    const getOutgoing = async (repoPath: string) => {
+      let cached = outgoingCache.get(repoPath);
+      if (!cached) {
+        cached = await listCrossingsFrom(handle, repoPath);
+        outgoingCache.set(repoPath, cached);
+        if (cached.truncated) crossingsTruncated = true;
+      }
+      if (cached.truncated && !cappedNoted) {
+        notes.push(TRACE_NOTES.crossingsCapped(MAX_CROSSINGS_TO_TRY));
+        cappedNoted = true;
+      }
+      return cached;
+    };
+
+    const traceCache = new Map<string, LocalTraceShape | null>();
+    const traceCached = async (
+      member: MemberHandle,
+      fromUid: string,
+      toUid: string,
+    ): Promise<LocalTraceShape | null> => {
+      const key = `${member.repoPath}\0${fromUid}\0${toUid}`;
+      if (traceCache.has(key)) return traceCache.get(key)!;
+      const raw = await deps.port.trace!(member.handle, {
+        from_uid: fromUid,
+        to_uid: toUid,
+        maxDepth: p.maxDepth,
+        includeTests: p.includeTests,
+      });
+      const seg = asLocalTrace(raw);
+      const r = seg && seg.status === 'ok' ? seg : null;
+      traceCache.set(key, r);
+      return r;
+    };
+
+    const rootOutgoing = await getOutgoing(fromEp.member.repoPath);
+    if (rootOutgoing.crossings.length === 0) {
       notes.push(TRACE_NOTES.destinationNoLink);
       return {
         status: 'not_found',
@@ -1244,98 +1395,161 @@ async function stitchToDestination(
         suggestion: 'Pass a `to` symbol for a symbol-to-symbol trace, or run group_sync.',
       };
     }
-    if (truncated) notes.push(TRACE_NOTES.crossingsCapped(MAX_CROSSINGS_TO_TRY));
 
-    const segACache = new Map<string, LocalTraceShape | null>();
-    const traceTo = async (uid: string): Promise<LocalTraceShape | null> => {
-      const cached = segACache.get(uid);
-      if (cached !== undefined) return cached;
-      const raw = await deps.port.trace!(fromEp.member.handle, {
-        from_uid: fromEp.symbol.id,
-        to_uid: uid,
-        maxDepth: p.maxDepth,
-        includeTests: p.includeTests,
+    let depthTruncated = false;
+    const terminals: DestTerminal[] = [];
+
+    const addTerminal = (state: DestState): void => {
+      const last = state.hops[state.hops.length - 1];
+      if (!last) return;
+      const { label, anon } = providerLabel(
+        last.crossing.providerName ?? '',
+        last.crossing.contractId,
+        last.crossing.providerUid ?? '',
+      );
+      terminals.push({
+        hops: state.hops,
+        fileLevel: state.fileLevel,
+        providerRepo: last.crossing.providerRepo ?? '',
+        crossing: last.crossing,
+        label,
+        anon,
       });
-      const seg = asLocalTrace(raw);
-      const r = seg && seg.status === 'ok' ? seg : null;
-      segACache.set(uid, r);
-      return r;
     };
 
-    // Collect EVERY connecting crossing (not just the first) so an ambiguous
-    // destination is reported as ambiguous, not silently resolved to the
-    // highest-confidence sibling. Two tiers:
-    //   PRECISE  — the consumer resolved to a real symbolUid that `from` reaches.
-    //              Strong: a successful `trace(from -> consumerUid)` proves it.
-    //   FILE     — the consumer uid is empty but `from` lives in the consumer's
-    //              file. WEAK: `trace(from -> from)` is trivially ok, so this only
-    //              proves the FILE makes the call, not that THIS `from` does.
-    type Hit = { crossing: CrossingRow; segA: LocalTraceShape };
-    const precise: Hit[] = [];
-    const fileLevel: Hit[] = [];
-    for (const crossing of crossings) {
-      if (crossing.consumerUid) {
-        const segA = await traceTo(crossing.consumerUid);
-        if (segA) precise.push({ crossing, segA });
-      } else if (sameFile(fromEp.symbol.filePath, crossing.consumerFile)) {
-        const segA = await traceTo(fromEp.symbol.id);
-        if (segA) fileLevel.push({ crossing, segA });
+    const hasUsableOutgoing = async (state: DestState): Promise<boolean> => {
+      const { crossings } = await getOutgoing(state.repoPath);
+      for (const crossing of crossings) {
+        const providerRepo = crossing.providerRepo ?? '';
+        const key = `${state.repoPath}\0${crossing.contractId}\0${providerRepo}\0${crossing.providerUid ?? ''}`;
+        if (state.visited.has(key)) continue;
+        let consumerUid = crossing.consumerUid;
+        if (!consumerUid) {
+          if (!sameFile(state.anchorFile, crossing.consumerFile)) continue;
+          consumerUid = state.anchorUid;
+        }
+        const segA = await traceCached(state.member, state.anchorUid, consumerUid);
+        if (segA) return true;
       }
+      return false;
+    };
+
+    async function explore(state: DestState): Promise<void> {
+      if (state.depth >= p.crossDepth) {
+        if (await hasUsableOutgoing(state)) depthTruncated = true;
+        addTerminal(state);
+        return;
+      }
+
+      const { crossings } = await getOutgoing(state.repoPath);
+      let expanded = false;
+
+      for (const crossing of crossings) {
+        const providerRepo = crossing.providerRepo ?? '';
+        const key = `${state.repoPath}\0${crossing.contractId}\0${providerRepo}\0${crossing.providerUid ?? ''}`;
+        if (state.visited.has(key)) continue;
+
+        let consumerUid = crossing.consumerUid;
+        let consumerViaFile = false;
+        if (!consumerUid) {
+          if (!sameFile(state.anchorFile, crossing.consumerFile)) continue;
+          consumerUid = state.anchorUid;
+          consumerViaFile = true;
+        }
+        const segA = await traceCached(state.member, state.anchorUid, consumerUid);
+        if (!segA) continue;
+
+        const childVisited = new Set(state.visited);
+        childVisited.add(key);
+        const child: DestState = {
+          repoPath: providerRepo,
+          member: memberByRepo.get(providerRepo) ?? state.member,
+          anchorUid: crossing.providerUid ?? '',
+          anchorFile: crossing.providerFile,
+          hops: [
+            ...state.hops,
+            { crossing, sourceRepo: state.repoPath, segment: segA },
+          ],
+          depth: state.depth + 1,
+          visited: childVisited,
+          fileLevel: state.fileLevel || consumerViaFile,
+        };
+        expanded = true;
+
+        const providerUid = crossing.providerUid ?? '';
+        const providerMember = providerRepo ? memberByRepo.get(providerRepo) : undefined;
+        if (providerUid && providerMember) {
+          await explore(child);
+        } else {
+          addTerminal(child);
+        }
+      }
+
+      if (!expanded && state.hops.length > 0) addTerminal(state);
     }
 
-    const endpointKey = (c: CrossingRow): string => `${c.providerRepo ?? ''} ${c.contractId}`;
-    const distinct = (hits: Hit[]): Hit[] => {
+    const rootState: DestState = {
+      repoPath: fromEp.member.repoPath,
+      member: fromEp.member,
+      anchorUid: fromEp.symbol.id,
+      anchorFile: fromEp.symbol.filePath,
+      hops: [],
+      depth: 0,
+      visited: new Set(),
+      fileLevel: false,
+    };
+    await explore(rootState);
+
+    if (depthTruncated) notes.push(TRACE_NOTES.depthTruncated(p.crossDepth));
+    const runtimeTruncated = depthTruncated || crossingsTruncated;
+
+    const endpointKey = (t: DestTerminal): string => `${t.providerRepo} ${t.crossing.contractId}`;
+    const distinct = (list: DestTerminal[]): DestTerminal[] => {
       const seen = new Set<string>();
-      const out: Hit[] = [];
-      for (const h of hits) {
-        const k = endpointKey(h.crossing);
+      const out: DestTerminal[] = [];
+      for (const t of list) {
+        const k = endpointKey(t);
         if (!seen.has(k)) {
           seen.add(k);
-          out.push(h);
+          out.push(t);
         }
       }
       return out;
     };
-    const candidatesFrom = (hits: Hit[]): GroupTraceCandidate[] =>
-      distinct(hits).map((h) => ({
-        repo: h.crossing.providerRepo ?? '',
-        id: h.crossing.contractId,
-        name: providerLabel(
-          h.crossing.providerName ?? '',
-          h.crossing.contractId,
-          h.crossing.providerUid ?? '',
-        ).label,
-        filePath: h.crossing.providerFile,
+    const candidatesFrom = (list: DestTerminal[]): GroupTraceCandidate[] =>
+      distinct(list).map((t) => ({
+        repo: t.providerRepo,
+        id: t.crossing.contractId,
+        name: t.label,
+        filePath: t.crossing.providerFile,
         startLine: 0,
       }));
 
-    const buildOk = (hit: Hit, fileLevelAnchor: boolean): GroupTraceOkResult => {
-      const { crossing, segA } = hit;
-      const providerRepo = crossing.providerRepo ?? '';
-      const { label, anon } = providerLabel(
-        crossing.providerName ?? '',
-        crossing.contractId,
-        crossing.providerUid ?? '',
-      );
-      const hopsA = tagHops(segA.hops, fromEp.member.repoPath);
-      const providerHop: TraceHop = {
-        name: label,
-        filePath: crossing.providerFile,
+    const buildOk = (t: DestTerminal): GroupTraceOkResult => {
+      const hopsOut: TraceHop[] = [];
+      const edgesOut: TraceEdge[] = [];
+      const crossingsOut: BridgeCrossing[] = [];
+      for (const h of t.hops) {
+        hopsOut.push(...tagHops(h.segment.hops, h.sourceRepo));
+        edgesOut.push(...segEdges(h.segment));
+        edgesOut.push({ relType: 'CONTRACT_LINK', confidence: h.crossing.confidence });
+        crossingsOut.push(
+          toBridgeCrossing(h.sourceRepo, h.crossing.providerRepo ?? '', h.crossing),
+        );
+      }
+      hopsOut.push({
+        name: t.label,
+        filePath: t.crossing.providerFile,
         startLine: 0,
-        repo: providerRepo,
-      };
-      const edgesA: TraceEdge[] = (segA.edges ?? []).map((e) => ({
-        relType: e.relType,
-        confidence: e.confidence,
-      }));
-      const boundaryEdge: TraceEdge = { relType: 'CONTRACT_LINK', confidence: crossing.confidence };
+        repo: t.providerRepo,
+      });
       const resultNotes = [...notes];
-      if (fileLevelAnchor) resultNotes.push(TRACE_NOTES.fileBoundaryFallback);
-      if (anon) {
+      if (t.fileLevel) resultNotes.push(TRACE_NOTES.fileBoundaryFallback);
+      if (t.anon) {
         resultNotes.push(
           TRACE_NOTES.anonymousHandler(
-            crossing.contractId,
-            `${providerRepo}:${crossing.providerFile}`,
+            t.crossing.contractId,
+            `${t.providerRepo}:${t.crossing.providerFile}`,
           ),
         );
       }
@@ -1343,57 +1557,44 @@ async function stitchToDestination(
         status: 'ok',
         group: p.name,
         from: endpointFrom(fromEp),
-        to: { name: label, filePath: crossing.providerFile, startLine: 0, repo: providerRepo },
-        crossings: [
-          {
-            fromRepo: fromEp.member.repoPath,
-            toRepo: providerRepo,
-            contractId: crossing.contractId,
-            contractType: crossing.contractType,
-            matchType: crossing.matchType,
-            confidence: crossing.confidence,
-            ...(crossing.serviceName ? { serviceName: crossing.serviceName } : {}),
-          },
-        ],
-        hopCount: edgesA.length + 1,
-        hops: [...hopsA, providerHop],
-        edges: [...edgesA, boundaryEdge],
-        // The cap already marked this result; the bridge's completeness folds
-        // into the same fields rather than beside them.
-        ...traceCompleteness(bridge, truncated),
+        to: {
+          name: t.label,
+          filePath: t.crossing.providerFile,
+          startLine: 0,
+          repo: t.providerRepo,
+        },
+        crossings: crossingsOut,
+        hopCount: edgesOut.length,
+        hops: hopsOut,
+        edges: edgesOut,
+        ...traceCompleteness(bridge, runtimeTruncated),
         notes: resultNotes,
       };
     };
 
     // Precise hits win. Crossings are pre-sorted by confidence, so the first
-    // distinct precise hit is the strongest. More than one DISTINCT precise
-    // endpoint means `from` genuinely reaches several — report it as ambiguous.
-    const distinctPrecise = distinct(precise);
-    if (distinctPrecise.length === 1) return buildOk(distinctPrecise[0]!, false);
-    if (distinctPrecise.length > 1) {
+    // distinct precise hit is the strongest.
+    const precise = distinct(terminals.filter((t) => !t.fileLevel));
+    if (precise.length === 1) return buildOk(precise[0]!);
+    if (precise.length > 1) {
       return {
         status: 'ambiguous',
         group: p.name,
         role: 'to',
         candidates: candidatesFrom(precise),
-        // The candidate LIST is what an incomplete bridge shortens here.
-        ...traceCompleteness(bridge, truncated),
+        ...traceCompleteness(bridge, runtimeTruncated),
         notes: [...notes, TRACE_NOTES.destinationMultiple],
       };
     }
-    // No precise hit — fall back to the file-level anchor, but ONLY when it is
-    // unambiguous (a single endpoint). Multiple file-level endpoints cannot be
-    // disambiguated without a resolved consumer uid, so report them as candidates
-    // rather than guessing the highest-confidence one.
-    const distinctFile = distinct(fileLevel);
-    if (distinctFile.length === 1) return buildOk(distinctFile[0]!, true);
-    if (distinctFile.length > 1) {
+    const fileLevelHits = distinct(terminals.filter((t) => t.fileLevel));
+    if (fileLevelHits.length === 1) return buildOk(fileLevelHits[0]!);
+    if (fileLevelHits.length > 1) {
       return {
         status: 'ambiguous',
         group: p.name,
         role: 'to',
-        candidates: candidatesFrom(fileLevel),
-        ...traceCompleteness(bridge, truncated),
+        candidates: candidatesFrom(fileLevelHits),
+        ...traceCompleteness(bridge, runtimeTruncated),
         notes: [...notes, TRACE_NOTES.destinationAmbiguousFile],
       };
     }
@@ -1404,7 +1605,7 @@ async function stitchToDestination(
       group: p.name,
       role: 'to',
       query: p.from_uid ?? p.from,
-      ...traceCompleteness(bridge, truncated),
+      ...traceCompleteness(bridge, runtimeTruncated),
       notes,
       suggestion: 'Trace from the function that issues the HTTP request, or pass a `to` symbol.',
     };

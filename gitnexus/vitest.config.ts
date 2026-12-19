@@ -109,6 +109,8 @@ const LBUG_DB_TESTS = [
   'test/integration/group/group-service-discovery.test.ts',
   // ticket 05：真实写入 bridge.lbug（原生 @ladybugdb/core），与其余原生 DB 用例串行。
   'test/integration/group/group-auto-discovery.test.ts',
+  // ticket 06：通过 importOriginal 加载 bridge-db（原生 @ladybugdb/core），与其余原生 DB 用例串行。
+  'test/integration/group/group-multihop-trace.test.ts',
   'test/integration/fts-stemmer-sweep.test.ts',
   'test/integration/lbug-multiwriter-deadlock.test.ts',
   'test/integration/extension-binary-real.test.ts',
