@@ -26,16 +26,16 @@
 import { resolveGroupConfig } from './auto-group.js';
 import { GroupNotFoundError } from './config-parser.js';
 import { getGroupDir } from './storage.js';
-import {
-  bridgeProvenanceUnknown,
-  clampCrossDepth,
-  crossRepoCompleteness,
-  ensureBridgeReady,
-} from './cross-impact.js';
+import { bridgeProvenanceUnknown, clampCrossDepth, crossRepoCompleteness } from './cross-impact.js';
 import type { CrossRepoCompleteness } from './completeness.js';
 import { truncationFields } from './completeness.js';
 import { compareCodeUnits } from '../../lib/utils.js';
-import { closeBridgeDb, queryBridge } from './bridge-db.js';
+import { closeBridgeDb } from './bridge-db.js';
+import {
+  openGroupAssociation,
+  queryAssociationCrossingsFrom,
+  type GroupAssociationSource,
+} from './association-source.js';
 import { repoInSubgroup } from './group-path-utils.js';
 import type {
   GroupPdgFlowHop,
@@ -44,7 +44,6 @@ import type {
   GroupToolPort,
 } from './service.js';
 import type {
-  BridgeHandle,
   BridgeMeta,
   GroupConfig,
   GroupImpactTruncationReason,
@@ -334,7 +333,7 @@ const MAX_CROSSINGS_TO_TRY = 50;
 // provider's repo + symbol name so the endpoint can be reported even when it has
 // no resolved symbolUid (an anonymous handler), and so multi-hop trace can use
 // the same outgoing-edge query from each hop's repo.
-const CY_CROSSINGS_FROM = `
+export const CY_CROSSINGS_FROM = `
 MATCH (consumer:Contract)-[l:ContractLink]->(provider:Contract)
 WHERE consumer.repo = $fromRepo
   AND consumer.role = 'consumer'
@@ -418,12 +417,16 @@ function destRowToCrossing(r: Record<string, unknown>): CrossingRow | null {
 }
 
 async function listCrossingsFrom(
-  handle: BridgeHandle,
+  source: GroupAssociationSource,
   fromRepo: string,
 ): Promise<{ crossings: CrossingRow[]; truncated: boolean }> {
-  const rows = await queryBridge<Record<string, unknown>>(handle, CY_CROSSINGS_FROM, { fromRepo });
+  const rows = await queryAssociationCrossingsFrom(
+    source,
+    fromRepo,
+    MAX_CROSSINGS_TO_TRY + 1,
+  );
   const all: CrossingRow[] = [];
-  for (const raw of rows) {
+  for (const raw of rows as unknown as Array<Record<string, unknown>>) {
     const c = destRowToCrossing(raw);
     if (c) all.push(c);
   }
@@ -948,11 +951,10 @@ async function stitchCrossRepo(
   notes: string[],
   memberByRepo: Map<string, MemberHandle>,
 ): Promise<GroupTraceResult> {
-  const bridgePrep = await ensureBridgeReady(groupDir);
-  if ('error' in bridgePrep) {
-    return { status: 'error', group: p.name, error: bridgePrep.error, notes };
+  const source = await openGroupAssociation(p.name, groupDir);
+  if ('error' in source) {
+    return { status: 'error', group: p.name, error: source.error, notes };
   }
-  const handle = bridgePrep.handle;
 
   if (p.crossDepthWarning) notes.push(p.crossDepthWarning);
   if (p.pdg) notes.push(TRACE_NOTES.pdgRequested);
@@ -965,7 +967,7 @@ async function stitchCrossRepo(
     // 单跳只声明 from/to 两仓；crossDepth>1 时中间仓库可以位于两者之间，
     // 因此需要按全部仓库评估完整性。
     const bridge = bridgeCompletenessFor(
-      bridgePrep.meta,
+      source.meta,
       p.crossDepth > 1
         ? () => true
         : (repoPath) =>
@@ -979,7 +981,7 @@ async function stitchCrossRepo(
     const getOutgoing = async (repoPath: string) => {
       let cached = outgoingCache.get(repoPath);
       if (!cached) {
-        cached = await listCrossingsFrom(handle, repoPath);
+        cached = await listCrossingsFrom(source, repoPath);
         outgoingCache.set(repoPath, cached);
         if (cached.truncated) crossingsTruncated = true;
       }
@@ -1249,8 +1251,18 @@ async function stitchCrossRepo(
           : 'A ContractLink exists between the repos, but no local path reaches the consumer ' +
             'call site or leaves the provider handler. Try a higher maxDepth.',
     };
+  } catch (err) {
+    if (source.kind === 'neo4j') {
+      return {
+        status: 'error',
+        group: p.name,
+        error: err instanceof Error ? err.message : String(err),
+        notes,
+      };
+    }
+    throw err;
   } finally {
-    await closeBridgeDb(handle);
+    if (source.kind === 'local') await closeBridgeDb(source.handle);
   }
 }
 
@@ -1327,11 +1339,10 @@ async function stitchToDestination(
   degradedNoteList: string[],
   memberByRepo: Map<string, MemberHandle>,
 ): Promise<GroupTraceResult> {
-  const bridgePrep = await ensureBridgeReady(groupDir);
-  if ('error' in bridgePrep) {
-    return { status: 'error', group: p.name, error: bridgePrep.error, notes: [] };
+  const source = await openGroupAssociation(p.name, groupDir);
+  if ('error' in source) {
+    return { status: 'error', group: p.name, error: source.error, notes: [] };
   }
-  const handle = bridgePrep.handle;
   // Seed with degraded-member notes so EVERY outcome (success included) carries
   // them — a successful destination trace can still be incomplete if a member
   // repo could not be queried.
@@ -1342,7 +1353,7 @@ async function stitchToDestination(
     // Inside the `try` for the lease reason above `stitchCrossRepo`'s copy. A
     // destination trace declares NO `to`: the call may land in any member, so
     // every repo is in the query's scope.
-    const bridge = bridgeCompletenessFor(bridgePrep.meta, () => true);
+    const bridge = bridgeCompletenessFor(source.meta, () => true);
 
     const outgoingCache = new Map<string, { crossings: CrossingRow[]; truncated: boolean }>();
     let crossingsTruncated = false;
@@ -1350,7 +1361,7 @@ async function stitchToDestination(
     const getOutgoing = async (repoPath: string) => {
       let cached = outgoingCache.get(repoPath);
       if (!cached) {
-        cached = await listCrossingsFrom(handle, repoPath);
+        cached = await listCrossingsFrom(source, repoPath);
         outgoingCache.set(repoPath, cached);
         if (cached.truncated) crossingsTruncated = true;
       }
@@ -1609,8 +1620,18 @@ async function stitchToDestination(
       notes,
       suggestion: 'Trace from the function that issues the HTTP request, or pass a `to` symbol.',
     };
+  } catch (err) {
+    if (source.kind === 'neo4j') {
+      return {
+        status: 'error',
+        group: p.name,
+        error: err instanceof Error ? err.message : String(err),
+        notes,
+      };
+    }
+    throw err;
   } finally {
-    await closeBridgeDb(handle);
+    if (source.kind === 'local') await closeBridgeDb(source.handle);
   }
 }
 

@@ -11,6 +11,33 @@ export type GroupAssociationSource =
 
 export type OpenGroupAssociationResult = GroupAssociationSource | { error: string };
 
+/** 与本地 CY_NEIGHBORS_* 同列形状的邻居行。 */
+export interface AssociationNeighborRow {
+  neighborRepo: string;
+  neighborUid: string;
+  neighborFilePath?: string;
+  matchType: string;
+  confidence: number;
+  contractId: string;
+  contractType: string;
+  serviceName?: string;
+}
+
+/** 与本地 CY_CROSSINGS_FROM 同列形状的起点跨仓链接行。 */
+export interface AssociationCrossingRow {
+  consumerUid: string;
+  providerUid: string;
+  consumerFile: string;
+  providerFile: string;
+  providerRepo?: string;
+  providerName?: string;
+  matchType: string;
+  confidence: number;
+  contractId: string;
+  contractType: string;
+  serviceName?: string;
+}
+
 export type GroupRegistryReadResult =
   | { ok: true; registry: ContractRegistry; skippedCorrupt: number; suppressionUnreadable: boolean }
   | { ok: false; error: string };
@@ -36,11 +63,17 @@ const sanitizeNeo4jErrorMessage = (err: unknown): string => {
   return sanitized || 'unknown Neo4j error';
 };
 
-const associationReadError = (groupName: string, err: unknown): string => {
+const associationError = (prefix: string, groupName: string, err: unknown): string => {
   const message = sanitizeNeo4jErrorMessage(err);
   if (message.includes(`"${groupName}"`)) return message;
-  return `Failed to read Neo4j group association for group "${groupName}": ${message}`;
+  return `${prefix} for group "${groupName}": ${message}`;
 };
+
+const associationReadError = (groupName: string, err: unknown): string =>
+  associationError('Failed to read Neo4j group association', groupName, err);
+
+const associationQueryError = (groupName: string, err: unknown): string =>
+  associationError('Failed to query Neo4j group association', groupName, err);
 
 type AssociationStoreModule = typeof import('../neo4j/group-association-store.js');
 
@@ -108,4 +141,60 @@ export async function loadGroupRegistryForRead(
   } catch (err) {
     return { ok: false, error: associationReadError(groupName, err) };
   }
+}
+
+const loadAssociationStore = async (): Promise<AssociationStoreModule> =>
+  await import('../neo4j/group-association-store.js');
+
+const queryNeo4jAssociation = async <T>(
+  groupName: string,
+  run: (store: AssociationStoreModule) => Promise<T>,
+): Promise<T> => {
+  try {
+    const store = await loadAssociationStore();
+    return await run(store);
+  } catch (err) {
+    throw new Error(associationQueryError(groupName, err), { cause: err });
+  }
+};
+
+/** 按来源查询邻居行：本地沿用现有 bridge Cypher，Neo4j 模式读组关联。 */
+export async function queryAssociationNeighbors(
+  source: GroupAssociationSource,
+  params: { localRepo: string; uids: string[]; direction: 'upstream' | 'downstream' },
+): Promise<AssociationNeighborRow[]> {
+  if (params.uids.length === 0) return [];
+  if (source.kind === 'local') {
+    const { CY_NEIGHBORS_UPSTREAM, CY_NEIGHBORS_DOWNSTREAM } = await import('./cross-impact.js');
+    const { queryBridge } = await import('./bridge-db.js');
+    const cypher =
+      params.direction === 'upstream' ? CY_NEIGHBORS_UPSTREAM : CY_NEIGHBORS_DOWNSTREAM;
+    const rows = await queryBridge<Record<string, unknown>>(source.handle, cypher, {
+      localRepo: params.localRepo,
+      uids: params.uids,
+    });
+    return rows as unknown as AssociationNeighborRow[];
+  }
+  return await queryNeo4jAssociation(source.groupName, (store) =>
+    store.queryAssociationNeighborRows(source.groupName, params),
+  ) as AssociationNeighborRow[];
+}
+
+/** 按来源查询起点跨仓链接行；本地 CY_CROSSINGS_FROM 已内含 LIMIT 51。 */
+export async function queryAssociationCrossingsFrom(
+  source: GroupAssociationSource,
+  fromRepo: string,
+  limit: number,
+): Promise<AssociationCrossingRow[]> {
+  if (source.kind === 'local') {
+    const { CY_CROSSINGS_FROM } = await import('./cross-trace.js');
+    const { queryBridge } = await import('./bridge-db.js');
+    const rows = await queryBridge<Record<string, unknown>>(source.handle, CY_CROSSINGS_FROM, {
+      fromRepo,
+    });
+    return rows as unknown as AssociationCrossingRow[];
+  }
+  return await queryNeo4jAssociation(source.groupName, (store) =>
+    store.queryAssociationCrossingsFrom(source.groupName, fromRepo, limit),
+  ) as AssociationCrossingRow[];
 }
