@@ -59,6 +59,13 @@ import {
 } from './bridge-db.js';
 import { withGroupSyncLock } from './group-lock.js';
 import type { ContractRegistry } from './types.js';
+import { isNeo4jBackendEnabled } from '../neo4j/config.js';
+import { createNeo4jGroupExecutor } from './neo4j-graph-executor.js';
+import {
+  ensureGroupAssociationSchema,
+  groupAssociationMeta,
+  replaceGroupAssociation,
+} from '../neo4j/group-association-store.js';
 
 import { logger } from '../logger.js';
 import { holdNudgeBuffer } from '../tree-sitter/native-tree-release.js';
@@ -107,6 +114,9 @@ export type RegistryWriteOutcome =
   | 'no-prior-registry'
   | 'not-attempted';
 
+/** 本次同步实际使用的存储后端。 */
+export type StorageBackend = 'local' | 'neo4j';
+
 export interface SyncResult {
   contracts: StoredContract[];
   crossLinks: CrossLink[];
@@ -152,6 +162,8 @@ export interface SyncResult {
    * (0 contracts, 0 cross-links)" about a file it had deliberately left alone.
    */
   registryOutcome: RegistryWriteOutcome;
+  /** 本次同步实际使用的存储后端：本地组产物或 Neo4j 组关联。 */
+  storageBackend: StorageBackend;
   /** 由带 `meta.serviceName` 的契约汇总得到的服务节点摘要，本次同步始终返回数组。 */
   services: ServiceNode[];
 }
@@ -238,6 +250,15 @@ interface RegistryFileIdentity {
 
 const ABSENT_REGISTRY: RegistryFileIdentity = { present: false, size: 0, mtimeMs: 0, ino: 0 };
 
+const NEO4J_PRESERVED_WARNING =
+  '⚠️ No repo in this group could be read; kept the previous Neo4j group association. ' +
+  'This run did not overwrite it in Neo4j.';
+const NEO4J_NO_PRIOR_WARNING =
+  '⚠️ No repo in this group could be read, and there is no previous Neo4j group association ' +
+  'to fall back on; nothing was written to Neo4j.';
+const NEO4J_EXTRACTION_WARNING =
+  "⚠️ Could not extract contracts from this repo; its contracts are omitted from this sync.";
+
 /**
  * Stat `contracts.json` (the name storage.ts writes and service.ts reads, both
  * as a literal); any stat failure reads as "no identity to compare".
@@ -310,6 +331,7 @@ export function partitionManifestWindows(
 }
 
 export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promise<SyncResult> {
+  const neo4jMode = isNeo4jBackendEnabled();
   const missingRepos: string[] = [];
   const failedRepos: Array<{ repo: string; reason: string }> = [];
   const warnings: string[] = [];
@@ -330,6 +352,8 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
   // windowed manifest resolution below (re-init + lease per window). Keyed by
   // group path because manifest links reference repos by group path.
   const repoHandles = new Map<string, { poolId: string; lbugPath: string; repoPath: string }>();
+  // Neo4j 模式按组路径记录注册表仓库名，供逐仓提取与 manifest 窗口解析创建执行器。
+  const repoRegistryNames = new Map<string, string>();
   // Keep resolved disk paths even when extraction fails and removes the
   // corresponding handle; workspace discovery does not need a readable index.
   const resolvedRepoPaths = new Map<string, string>();
@@ -383,36 +407,43 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
           }
           resolvedRepoPaths.set(groupPath, handle.repoPath);
 
-          // Validate the registry-selected slot immediately before it is
-          // opened. A foreign or incomplete external slot is a registered but
-          // unreadable member, so the existing per-member degradation path
-          // remains the user-visible behavior.
-          if (!opts?.resolveRepoHandle) {
-            const storagePath = await requireRegisteredStoragePath(
-              { path: handle.repoPath, storagePath: handle.storagePath },
-              STATUS_STORAGE_REQUIREMENTS,
-            );
-            handle = { ...handle, storagePath };
+          let executor: CypherExecutor;
+          if (neo4jMode) {
+            // Neo4j 模式不校验本地存储槽；仍要求源码可读，失败时按不可读归类。
+            await fs.readdir(handle.repoPath);
+            repoRegistryNames.set(groupPath, regName);
+            executor = createNeo4jGroupExecutor(regName);
+          } else {
+            // Validate the registry-selected slot immediately before it is
+            // opened. A foreign or incomplete external slot is a registered but
+            // unreadable member, so the existing per-member degradation path
+            // remains the user-visible behavior.
+            if (!opts?.resolveRepoHandle) {
+              const storagePath = await requireRegisteredStoragePath(
+                { path: handle.repoPath, storagePath: handle.storagePath },
+                STATUS_STORAGE_REQUIREMENTS,
+              );
+              handle = { ...handle, storagePath };
+            }
+
+            const poolId = handle.id;
+            lbugPath = resolveGraphPath(handle.storagePath);
+            await initLbug(poolId, lbugPath);
+            // Lease the repo for all of its contract extraction. Extractors yield
+            // to the event loop while they parse source files, so a long parse
+            // phase with no graph query lets the pool's idle sweep, or another
+            // caller opening more repos than the pool holds, close this repo
+            // between two of its queries. The extractors swallow the resulting
+            // query errors, so the sync would lose its graph enrichment without
+            // reporting anything. Released in the finally below; deferred manifest
+            // resolution re-inits and leases each repo per window (issue #2189).
+            releaseExtractionLease = pinRepo(poolId);
+            activeReleases.add(releaseExtractionLease);
+            // Record the pool identity so windowed resolution can re-init.
+            repoHandles.set(groupPath, { poolId, lbugPath, repoPath: handle.repoPath });
+
+            executor = (query, params) => executeParameterized(poolId, query, params ?? {});
           }
-
-          const poolId = handle.id;
-          lbugPath = resolveGraphPath(handle.storagePath);
-          await initLbug(poolId, lbugPath);
-          // Lease the repo for all of its contract extraction. Extractors yield
-          // to the event loop while they parse source files, so a long parse
-          // phase with no graph query lets the pool's idle sweep, or another
-          // caller opening more repos than the pool holds, close this repo
-          // between two of its queries. The extractors swallow the resulting
-          // query errors, so the sync would lose its graph enrichment without
-          // reporting anything. Released in the finally below; deferred manifest
-          // resolution re-inits and leases each repo per window (issue #2189).
-          releaseExtractionLease = pinRepo(poolId);
-          activeReleases.add(releaseExtractionLease);
-          // Record the pool identity so windowed resolution can re-init.
-          repoHandles.set(groupPath, { poolId, lbugPath, repoPath: handle.repoPath });
-
-          const executor: CypherExecutor = (query, params) =>
-            executeParameterized(poolId, query, params ?? {});
 
           const boundaries = await detectServiceBoundaries(handle.repoPath);
 
@@ -525,10 +556,14 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
           // and nothing else in this catch retains the original — for a change
           // whose entire purpose is surfacing a swallowed error, discarding the
           // stack before logging it defeats the point.
-          logger.warn(
-            { err, repo: regName, groupPath, lbugPath },
-            "⚠️ Could not read this repo's index; its contracts are omitted from this sync.",
-          );
+          if (neo4jMode) {
+            logger.warn({ err, repo: regName, groupPath }, NEO4J_EXTRACTION_WARNING);
+          } else {
+            logger.warn(
+              { err, repo: regName, groupPath, lbugPath },
+              "⚠️ Could not read this repo's index; its contracts are omitted from this sync.",
+            );
+          }
           unreadableRepos.push(groupPath);
           failedRepos.push({
             repo: groupPath,
@@ -541,6 +576,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
           // an index the same run says it could not read. Deleting an absent key
           // is a no-op, which is exactly the initLbug-threw case.
           repoHandles.delete(groupPath);
+          repoRegistryNames.delete(groupPath);
         } finally {
           if (releaseExtractionLease) {
             releaseExtractionLease();
@@ -587,7 +623,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
       // config.repos entry — a missing or failed repo has no handle (the catch
       // above deletes one it recorded), and intersecting against config keys
       // would try to initLbug an undefined path.
-      const knownRepos = new Set(repoHandles.keys());
+      const knownRepos = new Set(neo4jMode ? repoRegistryNames.keys() : repoHandles.keys());
       // Endpoints this sync could not read. Kept separate from `dangling`
       // because the two need different answers from the operator — and because
       // what happens to their contracts differs: a dangling endpoint still
@@ -627,6 +663,12 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
           const windowExecutors = new Map<string, CypherExecutor>();
           const leasedPoolIds = new Set<string>();
           for (const groupPath of window.repos) {
+            if (neo4jMode) {
+              const registryName = repoRegistryNames.get(groupPath);
+              if (!registryName) continue;
+              windowExecutors.set(groupPath, createNeo4jGroupExecutor(registryName));
+              continue;
+            }
             const h = repoHandles.get(groupPath);
             if (!h) continue;
             // Lease each distinct poolId once (two group paths can share one
@@ -770,9 +812,28 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
   // sync ahead of us wrote. This is the "before" half of the compare-and-swap
   // the total-failure branch performs below.
   const registryIdentityBeforeLock =
-    groupDir && persisting ? await readRegistryIdentity(groupDir) : ABSENT_REGISTRY;
+    !neo4jMode && groupDir && persisting ? await readRegistryIdentity(groupDir) : ABSENT_REGISTRY;
 
-  if (groupDir && persisting) {
+  if (neo4jMode && persisting) {
+    if (everyRepoFailed) {
+      const prior = await groupAssociationMeta(config.name);
+      if (prior) {
+        registryOutcome = 'preserved';
+        warnings.push(NEO4J_PRESERVED_WARNING);
+        logger.warn({ unreadableRepos, missingRepos }, NEO4J_PRESERVED_WARNING);
+      } else {
+        registryOutcome = 'no-prior-registry';
+        warnings.push(NEO4J_NO_PRIOR_WARNING);
+        logger.warn({ unreadableRepos, missingRepos }, NEO4J_NO_PRIOR_WARNING);
+      }
+    } else {
+      await ensureGroupAssociationSchema();
+      await replaceGroupAssociation(config.name, registry);
+      registryOutcome = 'written';
+    }
+  }
+
+  if (!neo4jMode && groupDir && persisting) {
     // 首次同步自动组时 groups/<name> 可能尚不存在；锁目录与产物写入都依赖它。
     await fs.mkdir(groupDir, { recursive: true });
     await withGroupSyncLock(groupDir, async () => {
@@ -968,6 +1029,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
     degradedLinks: crossLinks.filter((l) => l.degraded === true).length,
     repoSnapshots,
     registryOutcome,
+    storageBackend: neo4jMode ? 'neo4j' : 'local',
     services,
   };
 }
