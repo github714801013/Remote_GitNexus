@@ -26,7 +26,6 @@ const extractor = new HttpRouteExtractor();
 function makeRepo(repoPath: string, name = 'test-repo'): RepoHandle {
   return {
     id: name,
-    name,
     path: name,
     repoPath,
     storagePath: path.join(repoPath, '.gitnexus'),

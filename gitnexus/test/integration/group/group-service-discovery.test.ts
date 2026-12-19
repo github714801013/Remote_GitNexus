@@ -40,7 +40,6 @@ function write(root: string, rel: string, content: string): string {
 function makeRepo(repoPath: string, name: string): RepoHandle {
   return {
     id: name,
-    name,
     path: name,
     repoPath,
     storagePath: path.join(repoPath, '.gitnexus'),
