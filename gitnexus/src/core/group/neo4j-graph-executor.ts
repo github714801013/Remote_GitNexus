@@ -1,5 +1,9 @@
 import { NODE_TABLES, REL_TYPES } from 'gitnexus-shared';
 import { executeReadCypher } from '../neo4j/read-adapter.js';
+import {
+  sanitizeNeo4jError,
+  sanitizeNeo4jErrorMessage,
+} from '../neo4j/error-sanitizer.js';
 import type { CypherExecutor } from './contract-extractor.js';
 
 const UNSUPPORTED_QUERY_PREFIX = '不支持的 Neo4j 组图查询';
@@ -408,7 +412,15 @@ export const createNeo4jGroupExecutor = (repoId: string): CypherExecutor => {
     ) {
       throw new Error('Neo4j 组图执行器参数必须为对象');
     }
-    const rows = await executeReadCypher(translated, { ...(params ?? {}), repoId });
+    let rows: unknown;
+    try {
+      rows = await executeReadCypher(translated, { ...(params ?? {}), repoId });
+    } catch (err) {
+      throw new Error(
+        `Neo4j 组图查询失败（repo "${repoId}"）: ${sanitizeNeo4jErrorMessage(err)}`,
+        { cause: sanitizeNeo4jError(err) },
+      );
+    }
     return mapRows(rows);
   };
 };
