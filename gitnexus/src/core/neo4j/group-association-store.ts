@@ -1,6 +1,7 @@
 import neo4j from 'neo4j-driver';
 import { withNeo4jSession } from './driver.js';
 import { executeReadCypher } from './read-adapter.js';
+import { sanitizeNeo4jError, sanitizeNeo4jErrorMessage } from './error-sanitizer.js';
 import {
   contractNodeId,
   createContractLookupIndex,
@@ -310,26 +311,6 @@ export interface AssociationCrossingRow {
   serviceName?: string;
 }
 
-const sanitizeNeo4jErrorMessage = (err: unknown): string => {
-  let message = err instanceof Error ? err.message : String(err);
-  const configuredPassword = process.env.GITNEXUS_NEO4J_PASSWORD;
-  if (configuredPassword) {
-    message = message.split(configuredPassword).join('[redacted]');
-  }
-  message = message.replace(
-    /((?:bolt|neo4j)(?:\+s)?:\/\/)[^/\s@]+@/gi,
-    '$1[redacted]@',
-  );
-  message = message.replace(/\bAuthorization\s*[:=]\s*[^\r\n,;]+/gi, 'Authorization: [redacted]');
-  message = message.replace(/\b(Basic|Bearer)\s+[A-Za-z0-9._~+/-]+=*/gi, '$1 [redacted]');
-  message = message.replace(
-    /\b(password|passwd|pwd|token|secret|api[_-]?key|access[_-]?token)\b\s*[:=]\s*["']?[^"'\s,;]+/gi,
-    '$1=[redacted]',
-  );
-  const sanitized = message.trim();
-  return sanitized || 'unknown Neo4j error';
-};
-
 const wrapAssociationError = (
   prefix: string,
   groupName: string | null,
@@ -338,7 +319,7 @@ const wrapAssociationError = (
   const target = groupName === null ? '' : ` for group "${groupName}"`;
   return new Error(
     `${prefix}${target}: ${sanitizeNeo4jErrorMessage(err)}`,
-    { cause: err },
+    { cause: sanitizeNeo4jError(err) },
   );
 };
 
@@ -353,6 +334,29 @@ function assertNonEmptyString(value: unknown, message: string): asserts value is
     throw new Error(message);
   }
 }
+
+const assertRegistryShape = (registry: ContractRegistry): void => {
+  if (!registry || typeof registry !== 'object' || Array.isArray(registry)) {
+    throw new Error(REGISTRY_REQUIRED_ERROR);
+  }
+  if (
+    registry.repoSnapshots !== undefined &&
+    (registry.repoSnapshots === null ||
+      typeof registry.repoSnapshots !== 'object' ||
+      Array.isArray(registry.repoSnapshots))
+  ) {
+    throw new Error('registry.repoSnapshots must be an object.');
+  }
+  if (registry.services !== undefined && !Array.isArray(registry.services)) {
+    throw new Error('registry.services must be an array.');
+  }
+  if (registry.contracts !== undefined && !Array.isArray(registry.contracts)) {
+    throw new Error('registry.contracts must be an array.');
+  }
+  if (registry.crossLinks !== undefined && !Array.isArray(registry.crossLinks)) {
+    throw new Error('registry.crossLinks must be an array.');
+  }
+};
 
 const asNumber = (value: unknown): number => {
   if (typeof value === 'number') return value;
@@ -522,9 +526,7 @@ export const replaceGroupAssociation = async (
   registry: ContractRegistry,
 ): Promise<void> => {
   assertGroupName(groupName);
-  if (!registry || typeof registry !== 'object') {
-    throw new Error(REGISTRY_REQUIRED_ERROR);
-  }
+  assertRegistryShape(registry);
 
   const snapshotRows = Object.entries(registry.repoSnapshots ?? {}).map(
     ([repoPath, snapshot], ordinal) => ({
@@ -797,7 +799,10 @@ export const queryAssociationNeighborRows = async (
     throw new Error('params must be an object.');
   }
   assertNonEmptyString(params.localRepo, LOCAL_REPO_REQUIRED_ERROR);
-  if (!Array.isArray(params.uids)) {
+  if (
+    !Array.isArray(params.uids) ||
+    params.uids.some((uid) => typeof uid !== 'string' || uid.trim() === '')
+  ) {
     throw new Error(UIDS_REQUIRED_ERROR);
   }
   if (params.direction !== 'upstream' && params.direction !== 'downstream') {

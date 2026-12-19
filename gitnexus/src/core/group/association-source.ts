@@ -3,6 +3,7 @@
  * 与 cross-impact/cross-trace 通过延迟动态 import 解耦，避免静态循环依赖。
  */
 import { isNeo4jBackendEnabled } from '../neo4j/config.js';
+import { sanitizeNeo4jError, sanitizeNeo4jErrorMessage } from '../neo4j/error-sanitizer.js';
 import type { BridgeHandle, BridgeMeta, ContractRegistry } from './types.js';
 
 export type GroupAssociationSource =
@@ -45,23 +46,6 @@ export type GroupRegistryReadResult =
 /** 未同步错误与 group-association-store 保持同一文案，供无该导出的测试替身兜底。 */
 export const noGroupAssociationError = (groupName: string): string =>
   `No Neo4j group association for group "${groupName}". Run group_sync first.`;
-
-const sanitizeNeo4jErrorMessage = (err: unknown): string => {
-  let message = err instanceof Error ? err.message : String(err);
-  const configuredPassword = process.env.GITNEXUS_NEO4J_PASSWORD;
-  if (configuredPassword) {
-    message = message.split(configuredPassword).join('[redacted]');
-  }
-  message = message.replace(/((?:bolt|neo4j)(?:\+s)?:\/\/)[^/\s@]+@/gi, '$1[redacted]@');
-  message = message.replace(/\bAuthorization\s*[:=]\s*[^\r\n,;]+/gi, 'Authorization: [redacted]');
-  message = message.replace(/\b(Basic|Bearer)\s+[A-Za-z0-9._~+/-]+=*/gi, '$1 [redacted]');
-  message = message.replace(
-    /\b(password|passwd|pwd|token|secret|api[_-]?key|access[_-]?token)\b\s*[:=]\s*["']?[^"'\s,;]+/gi,
-    '$1=[redacted]',
-  );
-  const sanitized = message.trim();
-  return sanitized || 'unknown Neo4j error';
-};
 
 const associationError = (prefix: string, groupName: string, err: unknown): string => {
   const message = sanitizeNeo4jErrorMessage(err);
@@ -154,7 +138,7 @@ const queryNeo4jAssociation = async <T>(
     const store = await loadAssociationStore();
     return await run(store);
   } catch (err) {
-    throw new Error(associationQueryError(groupName, err), { cause: err });
+    throw new Error(associationQueryError(groupName, err), { cause: sanitizeNeo4jError(err) });
   }
 };
 

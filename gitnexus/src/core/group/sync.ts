@@ -60,6 +60,10 @@ import {
 import { withGroupSyncLock } from './group-lock.js';
 import type { ContractRegistry } from './types.js';
 import { isNeo4jBackendEnabled } from '../neo4j/config.js';
+import {
+  sanitizeNeo4jError,
+  sanitizeNeo4jErrorMessage,
+} from '../neo4j/error-sanitizer.js';
 import { createNeo4jGroupExecutor } from './neo4j-graph-executor.js';
 import {
   ensureGroupAssociationSchema,
@@ -557,7 +561,10 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
           // whose entire purpose is surfacing a swallowed error, discarding the
           // stack before logging it defeats the point.
           if (neo4jMode) {
-            logger.warn({ err, repo: regName, groupPath }, NEO4J_EXTRACTION_WARNING);
+            logger.warn(
+              { err: sanitizeNeo4jError(err), repo: regName, groupPath },
+              NEO4J_EXTRACTION_WARNING,
+            );
           } else {
             logger.warn(
               { err, repo: regName, groupPath, lbugPath },
@@ -567,7 +574,11 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
           unreadableRepos.push(groupPath);
           failedRepos.push({
             repo: groupPath,
-            reason: err instanceof Error ? err.message : String(err),
+            reason: neo4jMode
+              ? sanitizeNeo4jErrorMessage(err)
+              : err instanceof Error
+                ? err.message
+                : String(err),
           });
           // Forget the handle recorded above (present only if the failure came
           // after initLbug). Deferred manifest resolution derives its known-repo
