@@ -333,6 +333,7 @@ const MAX_CROSSINGS_TO_TRY = 50;
 // provider's repo + symbol name so the endpoint can be reported even when it has
 // no resolved symbolUid (an anonymous handler), and so multi-hop trace can use
 // the same outgoing-edge query from each hop's repo.
+/** 查询起点仓库所有跨仓契约链接的本地桥接 Cypher（已内含排序与 LIMIT 51）。 */
 export const CY_CROSSINGS_FROM = `
 MATCH (consumer:Contract)-[l:ContractLink]->(provider:Contract)
 WHERE consumer.repo = $fromRepo

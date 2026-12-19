@@ -399,6 +399,10 @@ const mapRows = (rows: unknown): Record<string, unknown>[] => {
   });
 };
 
+/**
+ * 创建按仓库隔离的代码图查询执行器：翻译本地 Cypher 方言、强制注入 repoId 参数，
+ * 并将查询异常脱敏后抛出。
+ */
 export const createNeo4jGroupExecutor = (repoId: string): CypherExecutor => {
   if (typeof repoId !== 'string' || repoId.trim().length === 0) {
     throw new Error('Neo4j 组图执行器需要非空的 repoId');

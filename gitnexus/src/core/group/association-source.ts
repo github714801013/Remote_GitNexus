@@ -6,10 +6,12 @@ import { isNeo4jBackendEnabled } from '../neo4j/config.js';
 import { sanitizeNeo4jError, sanitizeNeo4jErrorMessage } from '../neo4j/error-sanitizer.js';
 import type { BridgeHandle, BridgeMeta, ContractRegistry } from './types.js';
 
+/** 组关联查询来源：本地桥接图或 Neo4j 组关联。 */
 export type GroupAssociationSource =
   | { kind: 'local'; handle: BridgeHandle; meta: BridgeMeta }
   | { kind: 'neo4j'; groupName: string; meta: BridgeMeta };
 
+/** 打开组关联来源的结果；失败时返回错误文案。 */
 export type OpenGroupAssociationResult = GroupAssociationSource | { error: string };
 
 /** 与本地 CY_NEIGHBORS_* 同列形状的邻居行。 */
@@ -39,6 +41,7 @@ export interface AssociationCrossingRow {
   serviceName?: string;
 }
 
+/** 组契约登记读取结果；Neo4j 模式与本地 loadContractRegistryResilient 结构兼容。 */
 export type GroupRegistryReadResult =
   | { ok: true; registry: ContractRegistry; skippedCorrupt: number; suppressionUnreadable: boolean }
   | { ok: false; error: string };

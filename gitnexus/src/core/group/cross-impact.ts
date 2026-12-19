@@ -86,6 +86,7 @@ export const DEFAULT_LOCAL_IMPACT_TIMEOUT_MS = 30_000;
  */
 export const MAX_NEIGHBOR_FANOUT = 50;
 
+/** 查询上游邻居（提供方在本仓、消费方在其他仓）的本地桥接 Cypher。 */
 export const CY_NEIGHBORS_UPSTREAM = `
 MATCH (consumer:Contract)-[l:ContractLink]->(provider:Contract)
 WHERE provider.repo = $localRepo
@@ -101,6 +102,7 @@ RETURN consumer.repo AS neighborRepo,
        l.serviceName AS serviceName
 `;
 
+/** 查询下游邻居（消费方在本仓、提供方在其他仓）的本地桥接 Cypher。 */
 export const CY_NEIGHBORS_DOWNSTREAM = `
 MATCH (consumer:Contract)-[l:ContractLink]->(provider:Contract)
 WHERE consumer.repo = $localRepo

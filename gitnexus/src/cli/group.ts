@@ -32,6 +32,7 @@ function optionalUnitInterval(raw: FlagValue, flag: string): number | undefined 
   return n;
 }
 
+/** 按存储后端与实际写入结果生成 `group sync` 结果说明；无需输出时返回 null。 */
 export function formatGroupSyncOutcomeLine(
   outcome: RegistryWriteOutcome,
   storageBackend: StorageBackend,

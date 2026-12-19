@@ -24,10 +24,13 @@ import type {
   SymbolRef,
 } from '../group/types.js';
 
+/** 单次 UNWIND 写入批大小，避免超大组一次提交过多参数。 */
 export const GROUP_ASSOCIATION_WRITE_BATCH_SIZE = 500;
+/** Neo4j 组关联写入事务超时时间（毫秒）。 */
 export const GROUP_ASSOCIATION_WRITE_TIMEOUT_MS = 600_000;
 
 const GROUP_ASSOCIATION_LABELS = ['Group', 'RepoSnapshot', 'Service', 'Contract'] as const;
+/** 组关联节点唯一约束语句，按组区分命名空间。 */
 export const GROUP_ASSOCIATION_CONSTRAINTS: string[] = [
   'CREATE CONSTRAINT gitnexus_Group_groupName IF NOT EXISTS FOR (n:`Group`) REQUIRE n.groupName IS UNIQUE',
   'CREATE CONSTRAINT gitnexus_RepoSnapshot_group_repoPath IF NOT EXISTS FOR (n:`RepoSnapshot`) REQUIRE (n.groupName, n.repoPath) IS UNIQUE',
@@ -35,12 +38,14 @@ export const GROUP_ASSOCIATION_CONSTRAINTS: string[] = [
   'CREATE CONSTRAINT gitnexus_Contract_group_id IF NOT EXISTS FOR (n:`Contract`) REQUIRE (n.groupName, n.id) IS UNIQUE',
 ];
 
+/** 组关联契约查询索引语句。 */
 export const GROUP_ASSOCIATION_INDEXES: string[] = [
   'CREATE INDEX gitnexus_Contract_group_repo IF NOT EXISTS FOR (n:`Contract`) ON (n.groupName, n.repo)',
   'CREATE INDEX gitnexus_Contract_group_contractId IF NOT EXISTS FOR (n:`Contract`) ON (n.groupName, n.contractId)',
   'CREATE INDEX gitnexus_Contract_group_symbolUid IF NOT EXISTS FOR (n:`Contract`) ON (n.groupName, n.symbolUid)',
 ];
 
+/** 组未同步到 Neo4j 时的统一错误文案。 */
 export const NO_GROUP_ASSOCIATION_ERROR = (groupName: string): string =>
   `No Neo4j group association for group "${groupName}". Run group_sync first.`;
 
@@ -280,12 +285,14 @@ ORDER BY l.confidence DESC, contractId, consumerUid, providerUid
 LIMIT $limit
 `.trim();
 
+/** 查询组关联邻居行的过滤条件。 */
 export interface AssociationNeighborQuery {
   localRepo: string;
   uids: string[];
   direction: 'upstream' | 'downstream';
 }
 
+/** 组关联邻居查询返回行，列形状与本地跨仓桥接查询一致。 */
 export interface AssociationNeighborRow {
   neighborRepo: string;
   neighborUid: string;
@@ -297,6 +304,7 @@ export interface AssociationNeighborRow {
   serviceName?: string;
 }
 
+/** 组关联起点跨仓链接行，列形状与本地跨仓追踪查询一致。 */
 export interface AssociationCrossingRow {
   consumerUid: string;
   providerUid: string;
@@ -503,6 +511,7 @@ const readEndpoint = (
   };
 };
 
+/** 确保组关联所需的约束和索引存在（幂等）。 */
 export const ensureGroupAssociationSchema = async (): Promise<void> => {
   const statements = [...GROUP_ASSOCIATION_CONSTRAINTS, ...GROUP_ASSOCIATION_INDEXES];
   try {
@@ -521,6 +530,7 @@ export const ensureGroupAssociationSchema = async (): Promise<void> => {
   }
 };
 
+/** 在单个写事务内原子替换某组的全部关联快照，其他组不受影响。 */
 export const replaceGroupAssociation = async (
   groupName: string,
   registry: ContractRegistry,
@@ -651,6 +661,7 @@ export const replaceGroupAssociation = async (
   }
 };
 
+/** 读取某组完整关联快照；组未同步时返回 null。 */
 export const readGroupAssociation = async (
   groupName: string,
 ): Promise<ContractRegistry | null> => {
@@ -777,6 +788,7 @@ export const readGroupAssociation = async (
   }
 };
 
+/** 读取某组关联完整性元数据；组未同步时返回 null。 */
 export const groupAssociationMeta = async (
   groupName: string,
 ): Promise<BridgeMeta | null> => {
@@ -790,6 +802,7 @@ export const groupAssociationMeta = async (
   }
 };
 
+/** 按组、方向与符号 UID 查询跨仓邻居行。 */
 export const queryAssociationNeighborRows = async (
   groupName: string,
   params: AssociationNeighborQuery,
@@ -824,6 +837,7 @@ export const queryAssociationNeighborRows = async (
   }
 };
 
+/** 按组与来源仓库查询起点跨仓链接行，按置信度/契约 ID/UID 排序并受 limit 限制。 */
 export const queryAssociationCrossingsFrom = async (
   groupName: string,
   fromRepo: string,
