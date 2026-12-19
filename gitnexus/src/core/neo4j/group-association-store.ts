@@ -1,5 +1,5 @@
-import neo4j, { type Session, type Transaction } from 'neo4j-driver';
-import { openNeo4jReadSession, withNeo4jSession } from './driver.js';
+import neo4j from 'neo4j-driver';
+import { withNeo4jSession } from './driver.js';
 import { executeReadCypher } from './read-adapter.js';
 import { sanitizeNeo4jError, sanitizeNeo4jErrorMessage } from './error-sanitizer.js';
 import {
@@ -15,6 +15,7 @@ import {
   type ContractLookupIndex,
 } from '../group/bridge-db.js';
 import { BRIDGE_SCHEMA_VERSION } from '../group/bridge-schema.js';
+import { compareCodeUnits } from '../../lib/utils.js';
 import type {
   BridgeMeta,
   ContractRegistry,
@@ -143,81 +144,110 @@ CREATE (consumer)-[l:ContractLink {
 FOREACH (_ IN CASE WHEN row.degraded = true THEN [1] ELSE [] END | SET l.degraded = true)
 `.trim();
 
-const READ_GROUP_CYPHER = `
-MATCH (g:Group {groupName: $groupName})
-RETURN g.version AS version,
+const GROUP_META_RETURN = `g.version AS version,
        g.generatedAt AS generatedAt,
        g.missingRepos AS missingRepos,
        g.hasUnreadableRepos AS hasUnreadableRepos,
        g.unreadableRepos AS unreadableRepos,
        g.hasSuppressedMatchStages AS hasSuppressedMatchStages,
-       g.suppressedMatchStages AS suppressedMatchStages
+       g.suppressedMatchStages AS suppressedMatchStages`;
+
+const READ_GROUP_CYPHER = `
+MATCH (g:Group {groupName: $groupName})
+RETURN ${GROUP_META_RETURN}
 `.trim();
 
-const READ_SNAPSHOTS_CYPHER = `
-MATCH (s:RepoSnapshot {groupName: $groupName})
-RETURN s.repoPath AS repoPath,
-       s.indexedAt AS indexedAt,
-       s.lastCommit AS lastCommit,
-       s.ordinal AS ordinal
-ORDER BY s.ordinal ASC
-`.trim();
-
-const READ_SERVICES_CYPHER = `
-MATCH (s:Service {groupName: $groupName})
-RETURN s.serviceName AS serviceName,
-       s.displayName AS displayName,
-       s.repo AS repo,
-       s.service AS service,
-       s.source AS source,
-       s.ordinal AS ordinal
-ORDER BY s.ordinal ASC
-`.trim();
-
-const READ_CONTRACTS_CYPHER = `
-MATCH (c:Contract {groupName: $groupName})
-RETURN c.id AS id,
-       c.ordinal AS ordinal,
-       c.contractId AS contractId,
-       c.type AS type,
-       c.role AS role,
-       c.repo AS repo,
-       c.service AS service,
-       c.symbolUid AS symbolUid,
-       c.filePath AS filePath,
-       c.symbolName AS symbolName,
-       c.symbolRefJson AS symbolRefJson,
-       c.confidence AS confidence,
-       c.metaJson AS metaJson
-ORDER BY c.ordinal ASC
-`.trim();
-
-const READ_CONTRACT_LINKS_CYPHER = `
-MATCH (consumer:Contract)-[l:ContractLink]->(provider:Contract)
+const READ_GROUP_ASSOCIATION_CYPHER = `
+MATCH (g:Group {groupName: $groupName})
+OPTIONAL MATCH (g)-[:HAS_SNAPSHOT]->(s:RepoSnapshot)
+WITH g, collect(CASE WHEN s IS NULL THEN null ELSE {
+  repoPath: s.repoPath,
+  indexedAt: s.indexedAt,
+  lastCommit: s.lastCommit,
+  ordinal: s.ordinal
+} END) AS snapshotRows
+OPTIONAL MATCH (g)-[:HAS_SERVICE]->(svc:Service)
+WITH g, snapshotRows, collect(CASE WHEN svc IS NULL THEN null ELSE {
+  serviceName: svc.serviceName,
+  displayName: svc.displayName,
+  repo: svc.repo,
+  service: svc.service,
+  source: svc.source,
+  ordinal: svc.ordinal
+} END) AS serviceRows
+OPTIONAL MATCH (g)-[:HAS_CONTRACT]->(c:Contract)
+WITH g, snapshotRows, serviceRows, collect(CASE WHEN c IS NULL THEN null ELSE {
+  id: c.id,
+  ordinal: c.ordinal,
+  contractId: c.contractId,
+  type: c.type,
+  role: c.role,
+  repo: c.repo,
+  service: c.service,
+  symbolUid: c.symbolUid,
+  filePath: c.filePath,
+  symbolName: c.symbolName,
+  symbolRefJson: c.symbolRefJson,
+  confidence: c.confidence,
+  metaJson: c.metaJson
+} END) AS contractRows
+OPTIONAL MATCH (g)-[:HAS_CONTRACT]->(consumer:Contract)-[l:ContractLink]->(provider:Contract)
 WHERE consumer.groupName = $groupName
   AND provider.groupName = $groupName
-RETURN consumer.repo AS fromRepo,
-       consumer.service AS fromService,
-       consumer.symbolUid AS fromSymbolUid,
-       consumer.filePath AS fromFilePath,
-       consumer.symbolName AS fromSymbolName,
-       consumer.symbolRefJson AS fromSymbolRefJson,
-       provider.repo AS toRepo,
-       provider.service AS toService,
-       provider.symbolUid AS toSymbolUid,
-       provider.filePath AS toFilePath,
-       provider.symbolName AS toSymbolName,
-       provider.symbolRefJson AS toSymbolRefJson,
-       l.matchType AS matchType,
-       l.confidence AS confidence,
-       l.contractId AS contractId,
-       l.fromRepo AS linkFromRepo,
-       l.toRepo AS linkToRepo,
-       l.serviceName AS serviceName,
-       l.type AS type,
-       l.ordinal AS ordinal,
-       l.degraded AS degraded
-ORDER BY l.ordinal ASC
+WITH g, snapshotRows, serviceRows, contractRows, collect(CASE WHEN l IS NULL THEN null ELSE {
+  fromRepo: consumer.repo,
+  fromService: consumer.service,
+  fromSymbolUid: consumer.symbolUid,
+  fromFilePath: consumer.filePath,
+  fromSymbolName: consumer.symbolName,
+  fromSymbolRefJson: consumer.symbolRefJson,
+  toRepo: provider.repo,
+  toService: provider.service,
+  toSymbolUid: provider.symbolUid,
+  toFilePath: provider.filePath,
+  toSymbolName: provider.symbolName,
+  toSymbolRefJson: provider.symbolRefJson,
+  matchType: l.matchType,
+  confidence: l.confidence,
+  contractId: l.contractId,
+  linkFromRepo: l.fromRepo,
+  linkToRepo: l.toRepo,
+  serviceName: l.serviceName,
+  type: l.type,
+  ordinal: l.ordinal,
+  degraded: l.degraded
+} END) AS linkRows
+RETURN ${GROUP_META_RETURN},
+       snapshotRows,
+       serviceRows,
+       contractRows,
+       linkRows
+`.trim();
+
+const READ_GROUP_SNAPSHOT_CYPHER = `
+MATCH (g:Group {groupName: $groupName})
+OPTIONAL MATCH (g)-[:HAS_CONTRACT]->(consumer:Contract)-[l:ContractLink]->(provider:Contract)
+WHERE consumer.groupName = $groupName
+  AND provider.groupName = $groupName
+WITH g, collect(CASE WHEN l IS NULL THEN null ELSE {
+  consumerRepo: consumer.repo,
+  consumerRole: consumer.role,
+  consumerSymbolUid: consumer.symbolUid,
+  consumerFilePath: consumer.filePath,
+  consumerType: consumer.type,
+  providerRepo: provider.repo,
+  providerRole: provider.role,
+  providerSymbolUid: provider.symbolUid,
+  providerFilePath: provider.filePath,
+  providerSymbolName: provider.symbolName,
+  providerType: provider.type,
+  matchType: l.matchType,
+  confidence: l.confidence,
+  contractId: l.contractId,
+  serviceName: l.serviceName
+} END) AS snapshotLinks
+RETURN ${GROUP_META_RETURN},
+       snapshotLinks
 `.trim();
 
 const NEIGHBOR_UPSTREAM_CYPHER = `
@@ -443,30 +473,16 @@ type ReadQueryRunner = (
   params?: Record<string, unknown>,
 ) => Promise<Array<Record<string, any>>>;
 
-/** 组关联读取快照：同一只读事务内的元数据与跨仓查询，共享一个 Neo4j 快照视图。 */
+/**
+ * 组关联读取快照：打开时用单条 Cypher 一次性读取组元数据与全部跨仓链接，
+ * 后续查询在内存投影上执行，不持有会话/事务，也不受打开后提交影响。
+ */
 export interface GroupAssociationReadSnapshot {
   meta: BridgeMeta;
   queryNeighbors(params: AssociationNeighborQuery): Promise<AssociationNeighborRow[]>;
   queryCrossings(fromRepo: string, limit: number): Promise<AssociationCrossingRow[]>;
   close(): Promise<void>;
 }
-
-const mapNeo4jRecords = (result: any): Array<Record<string, any>> => {
-  const records = Array.isArray(result?.records) ? result.records : [];
-  return records.map((record: any) => {
-    const keys = Array.isArray(record?.keys) ? record.keys : Object.keys(record ?? {});
-    const row: Record<string, any> = {};
-    for (const key of keys) {
-      row[key] = typeof record?.get === 'function' ? record.get(key) : record[key];
-    }
-    return row;
-  });
-};
-
-const runInTransaction = (tx: Pick<Transaction, 'run'>): ReadQueryRunner => async (
-  cypher,
-  params = {},
-) => mapNeo4jRecords(await tx.run(cypher, params));
 
 const runAutoCommitRead: ReadQueryRunner = async (cypher, params = {}) =>
   await executeReadCypher(cypher, params);
@@ -479,21 +495,13 @@ const readGroupRowWith = async (
   return rows && rows.length > 0 ? rows[0] : null;
 };
 
-const releaseReadSnapshot = async (
-  tx: Pick<Transaction, 'rollback'> | null,
-  session: Session | null,
-): Promise<void> => {
-  try {
-    if (tx) await tx.rollback();
-  } catch {
-    // session.close 会释放未结束的读取事务。
-  }
-  try {
-    if (session) await session.close();
-  } catch {
-    // 只读资源清理失败不能覆盖查询结果或原始错误。
-  }
-};
+const asObjectRows = (value: unknown): Array<Record<string, any>> =>
+  Array.isArray(value)
+    ? value.filter(
+        (entry): entry is Record<string, any> =>
+          Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry),
+      )
+    : [];
 
 const optionalRecordedArray = (
   row: Record<string, any>,
@@ -812,25 +820,136 @@ const buildRegistryFromRows = (
   };
 };
 
-const readRegistryWithRunner = async (
-  run: ReadQueryRunner,
+const readRegistryFromSingleQuery = async (
   groupName: string,
 ): Promise<ContractRegistry | null> => {
-  const groupRow = await readGroupRowWith(run, groupName);
-  if (!groupRow) return null;
-
-  const snapshotRows = sortByOrdinal(await run(READ_SNAPSHOTS_CYPHER, { groupName }));
-  const serviceRows = sortByOrdinal(await run(READ_SERVICES_CYPHER, { groupName }));
-  const contractRows = sortByOrdinal(await run(READ_CONTRACTS_CYPHER, { groupName }));
-  const linkRows = sortByOrdinal(await run(READ_CONTRACT_LINKS_CYPHER, { groupName }));
-
+  const rows = await runAutoCommitRead(READ_GROUP_ASSOCIATION_CYPHER, { groupName });
+  if (!rows || rows.length === 0) return null;
+  const groupRow = rows[0];
   return buildRegistryFromRows(
     groupRow,
-    snapshotRows,
-    serviceRows,
-    contractRows,
-    linkRows,
+    sortByOrdinal(asObjectRows(groupRow.snapshotRows)),
+    sortByOrdinal(asObjectRows(groupRow.serviceRows)),
+    sortByOrdinal(asObjectRows(groupRow.contractRows)),
+    sortByOrdinal(asObjectRows(groupRow.linkRows)),
   );
+};
+
+interface GroupSnapshotLink {
+  consumerRepo: string;
+  consumerRole: string;
+  consumerSymbolUid: string;
+  consumerFilePath: string;
+  consumerType: string;
+  providerRepo: string;
+  providerRole: string;
+  providerSymbolUid: string;
+  providerFilePath: string;
+  providerSymbolName: string;
+  providerType: string;
+  matchType: string;
+  confidence: number;
+  contractId: string;
+  serviceName?: string;
+}
+
+const toSnapshotLinks = (value: unknown): GroupSnapshotLink[] =>
+  asObjectRows(value).map((row) => ({
+    consumerRepo: String(row.consumerRepo ?? ''),
+    consumerRole: String(row.consumerRole ?? ''),
+    consumerSymbolUid: String(row.consumerSymbolUid ?? ''),
+    consumerFilePath: String(row.consumerFilePath ?? ''),
+    consumerType: String(row.consumerType ?? 'custom'),
+    providerRepo: String(row.providerRepo ?? ''),
+    providerRole: String(row.providerRole ?? ''),
+    providerSymbolUid: String(row.providerSymbolUid ?? ''),
+    providerFilePath: String(row.providerFilePath ?? ''),
+    providerSymbolName: String(row.providerSymbolName ?? ''),
+    providerType: String(row.providerType ?? 'custom'),
+    matchType: String(row.matchType ?? 'exact'),
+    confidence: asNumber(row.confidence),
+    contractId: String(row.contractId ?? ''),
+    serviceName: typeof row.serviceName === 'string' ? row.serviceName : undefined,
+  }));
+
+const queryNeighborsFromLinks = (
+  links: GroupSnapshotLink[],
+  params: AssociationNeighborQuery,
+): AssociationNeighborRow[] => {
+  if (params.uids.length === 0) return [];
+  const uidSet = new Set(params.uids);
+  const rows: AssociationNeighborRow[] = [];
+  for (const link of links) {
+    if (params.direction === 'upstream') {
+      if (link.providerRole !== 'provider') continue;
+      if (link.providerRepo !== params.localRepo) continue;
+      if (!uidSet.has(link.providerSymbolUid)) continue;
+      rows.push({
+        neighborRepo: link.consumerRepo,
+        neighborUid: link.consumerSymbolUid,
+        neighborFilePath: link.consumerFilePath,
+        matchType: link.matchType,
+        confidence: link.confidence,
+        contractId: link.contractId,
+        contractType: link.consumerType,
+        ...(link.serviceName !== undefined ? { serviceName: link.serviceName } : {}),
+      });
+    } else {
+      if (link.consumerRole !== 'consumer') continue;
+      if (link.consumerRepo !== params.localRepo) continue;
+      if (!uidSet.has(link.consumerSymbolUid)) continue;
+      rows.push({
+        neighborRepo: link.providerRepo,
+        neighborUid: link.providerSymbolUid,
+        neighborFilePath: link.providerFilePath,
+        matchType: link.matchType,
+        confidence: link.confidence,
+        contractId: link.contractId,
+        contractType: link.providerType,
+        ...(link.serviceName !== undefined ? { serviceName: link.serviceName } : {}),
+      });
+    }
+  }
+  return rows.sort(
+    (a, b) =>
+      b.confidence - a.confidence ||
+      compareCodeUnits(a.neighborRepo, b.neighborRepo) ||
+      compareCodeUnits(a.neighborUid, b.neighborUid) ||
+      compareCodeUnits(a.contractId, b.contractId),
+  );
+};
+
+const queryCrossingsFromLinks = (
+  links: GroupSnapshotLink[],
+  fromRepo: string,
+  limit: number,
+): AssociationCrossingRow[] => {
+  const rows: AssociationCrossingRow[] = [];
+  for (const link of links) {
+    if (link.consumerRole !== 'consumer' || link.providerRole !== 'provider') continue;
+    if (link.consumerRepo !== fromRepo) continue;
+    rows.push({
+      consumerUid: link.consumerSymbolUid,
+      providerUid: link.providerSymbolUid,
+      consumerFile: link.consumerFilePath,
+      providerFile: link.providerFilePath,
+      providerRepo: link.providerRepo,
+      providerName: link.providerSymbolName,
+      matchType: link.matchType,
+      confidence: link.confidence,
+      contractId: link.contractId,
+      contractType: link.consumerType,
+      ...(link.serviceName !== undefined ? { serviceName: link.serviceName } : {}),
+    });
+  }
+  rows.sort(
+    (a, b) =>
+      b.confidence - a.confidence ||
+      compareCodeUnits(a.contractId, b.contractId) ||
+      compareCodeUnits(a.consumerUid, b.consumerUid) ||
+      compareCodeUnits(a.providerUid, b.providerUid),
+  );
+  return rows.slice(0, limit);
 };
 
 const assertNeighborQueryParams = (params: AssociationNeighborQuery): void => {
@@ -905,60 +1024,39 @@ export const readGroupAssociation = async (
 ): Promise<ContractRegistry | null> => {
   assertGroupName(groupName);
   try {
-    return await withNeo4jSession(async (session) => {
-      return await session.executeRead(async (tx) => {
-        return await readRegistryWithRunner(runInTransaction(tx), groupName);
-      });
-    });
+    // 单条 Cypher 在 READ COMMITTED 下提供语句级一致视图，避免元数据与明细混读。
+    return await readRegistryFromSingleQuery(groupName);
   } catch (err) {
     throw wrapAssociationError(READ_ERROR_PREFIX, groupName, err);
   }
 };
 
 /**
- * 打开组关联读取快照：元数据与后续跨仓查询在同一只读事务内执行，
- * 即使同步事务在查询步骤之间提交，也始终看到同一份完整旧/新快照。
- * 调用方用完必须调用 close()。
+ * 打开组关联读取快照：单条 Cypher 一次性读取组元数据与全部跨仓链接，
+ * 后续查询在内存投影上执行；不持有会话/事务，close 为幂等空操作。
  */
 export const openGroupAssociationSnapshot = async (
   groupName: string,
 ): Promise<GroupAssociationReadSnapshot | null> => {
   assertGroupName(groupName);
-  let session: Session | null = null;
-  let tx: Transaction | null = null;
   try {
-    session = openNeo4jReadSession();
-    tx = await session.beginTransaction();
-    const run = runInTransaction(tx);
-    const groupRow = await readGroupRowWith(run, groupName);
-    if (!groupRow) {
-      await releaseReadSnapshot(tx, session);
-      return null;
-    }
-
-    let closed = false;
-    const activeTx = tx;
-    const activeSession = session;
-    const close = async (): Promise<void> => {
-      if (closed) return;
-      closed = true;
-      await releaseReadSnapshot(activeTx, activeSession);
-    };
-
+    const rows = await runAutoCommitRead(READ_GROUP_SNAPSHOT_CYPHER, { groupName });
+    if (!rows || rows.length === 0) return null;
+    const groupRow = rows[0];
+    const links = toSnapshotLinks(groupRow.snapshotLinks);
     return {
       meta: buildMetaFromGroupRow(groupRow),
       queryNeighbors: async (params) => {
         assertNeighborQueryParams(params);
-        return await queryNeighborRowsWithRunner(run, groupName, params);
+        return queryNeighborsFromLinks(links, params);
       },
       queryCrossings: async (fromRepo, limit) => {
         assertCrossingsParams(fromRepo, limit);
-        return await queryCrossingsWithRunner(run, groupName, fromRepo, limit);
+        return queryCrossingsFromLinks(links, fromRepo, limit);
       },
-      close,
+      close: async (): Promise<void> => undefined,
     };
   } catch (err) {
-    await releaseReadSnapshot(tx, session);
     throw wrapAssociationError(READ_ERROR_PREFIX, groupName, err);
   }
 };

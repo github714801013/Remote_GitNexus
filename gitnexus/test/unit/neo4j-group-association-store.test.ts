@@ -4,14 +4,11 @@ import { EMBEDDING_TABLE_NAME, NODE_TABLES } from 'gitnexus-shared';
 
 const mocks = vi.hoisted(() => ({
   txRun: vi.fn(),
-  readTxRun: vi.fn(),
   executeWrite: vi.fn(),
-  executeRead: vi.fn(),
   withNeo4jSession: vi.fn(),
   executeReadCypher: vi.fn(),
 }));
-const { txRun, readTxRun, executeWrite, executeRead, withNeo4jSession, executeReadCypher } =
-  mocks;
+const { txRun, executeWrite, withNeo4jSession, executeReadCypher } = mocks;
 
 vi.mock('../../src/core/neo4j/driver.js', () => ({
   withNeo4jSession: mocks.withNeo4jSession,
@@ -29,6 +26,7 @@ import {
   NO_GROUP_ASSOCIATION_ERROR,
   ensureGroupAssociationSchema,
   groupAssociationMeta,
+  openGroupAssociationSnapshot,
   queryAssociationCrossingsFrom,
   queryAssociationNeighborRows,
   readGroupAssociation,
@@ -40,27 +38,14 @@ import type { ContractRegistry, StoredContract } from '../../src/core/group/type
 import { bridgeProvenanceUnknown } from '../../src/core/group/cross-impact.js';
 import { crossRepoCompleteness } from '../../src/core/group/completeness.js';
 
-const toNeo4jResult = (rows: Array<Record<string, any>>): { records: any[] } => ({
-  records: rows.map((row) => ({
-    keys: Object.keys(row),
-    get: (key: string) => row[key],
-  })),
-});
-
 const installDefaultMocks = (): void => {
   vi.clearAllMocks();
   txRun.mockReset();
   txRun.mockImplementation(async () => ({ records: [] }));
-  readTxRun.mockReset();
-  readTxRun.mockImplementation(async () => toNeo4jResult([]));
   executeWrite.mockReset();
   executeWrite.mockImplementation(async (work: any) => work({ run: txRun }));
-  executeRead.mockReset();
-  executeRead.mockImplementation(async (work: any) => work({ run: readTxRun }));
   withNeo4jSession.mockReset();
-  withNeo4jSession.mockImplementation(async (work: any) =>
-    work({ executeWrite, executeRead }),
-  );
+  withNeo4jSession.mockImplementation(async (work: any) => work({ executeWrite }));
   executeReadCypher.mockReset();
   executeReadCypher.mockImplementation(async () => []);
 };
@@ -162,96 +147,80 @@ const makeRegistry = (): ContractRegistry => ({
   ],
 });
 
+const toGroupAssociationRow = (registry: ContractRegistry): Record<string, any> => ({
+  version: registry.version,
+  generatedAt: registry.generatedAt,
+  missingRepos: registry.missingRepos,
+  hasUnreadableRepos: registry.unreadableRepos !== undefined,
+  unreadableRepos: registry.unreadableRepos ?? [],
+  hasSuppressedMatchStages: registry.suppressedMatchStages !== undefined,
+  suppressedMatchStages: registry.suppressedMatchStages ?? [],
+  snapshotRows: Object.entries(registry.repoSnapshots ?? {})
+    .map(([repoPath, snapshot], ordinal) => ({
+      repoPath,
+      indexedAt: snapshot.indexedAt,
+      lastCommit: snapshot.lastCommit,
+      ordinal,
+    }))
+    .reverse(),
+  serviceRows: (registry.services ?? [])
+    .map((service, ordinal) => ({
+      serviceName: service.serviceName,
+      displayName: service.displayName,
+      repo: service.repo,
+      service: service.service ?? null,
+      source: service.source ?? null,
+      ordinal,
+    }))
+    .reverse(),
+  contractRows: (registry.contracts ?? [])
+    .map((contract, ordinal) => ({
+      id: contractNodeIdFor(contract),
+      contractId: contract.contractId,
+      type: contract.type,
+      role: contract.role,
+      repo: contract.repo,
+      service: contract.service ?? null,
+      symbolUid: contract.symbolUid,
+      filePath: contract.symbolRef.filePath,
+      symbolName: contract.symbolName,
+      symbolRefJson: JSON.stringify(contract.symbolRef),
+      metaJson: JSON.stringify(contract.meta),
+      confidence: contract.confidence,
+      ordinal,
+    }))
+    .reverse(),
+  linkRows: (registry.crossLinks ?? [])
+    .map((link, ordinal) => ({
+      fromRepo: link.from.repo,
+      fromService: link.from.service ?? null,
+      fromSymbolUid: link.from.symbolUid,
+      fromFilePath: link.from.symbolRef.filePath,
+      fromSymbolName: link.from.symbolRef.name,
+      fromSymbolRefJson: JSON.stringify(link.from.symbolRef),
+      toRepo: link.to.repo,
+      toService: link.to.service ?? null,
+      toSymbolUid: link.to.symbolUid,
+      toFilePath: link.to.symbolRef.filePath,
+      toSymbolName: link.to.symbolRef.name,
+      toSymbolRefJson: JSON.stringify(link.to.symbolRef),
+      matchType: link.matchType,
+      confidence: link.confidence,
+      contractId: link.contractId,
+      linkFromRepo: link.from.repo,
+      linkToRepo: link.to.repo,
+      serviceName: link.serviceName ?? '',
+      type: link.type,
+      degraded: link.degraded === true ? true : null,
+      ordinal,
+    }))
+    .reverse(),
+});
+
 const mockReadForRegistry = (registry: ContractRegistry): void => {
-  readTxRun.mockImplementation(async (cypher: string) => {
-    let rows: Array<Record<string, any>> = [];
-    if (cypher.includes('MATCH (g:Group')) {
-      rows = [
-        {
-          version: registry.version,
-          generatedAt: registry.generatedAt,
-          missingRepos: registry.missingRepos,
-          hasUnreadableRepos: registry.unreadableRepos !== undefined,
-          unreadableRepos: registry.unreadableRepos ?? [],
-          hasSuppressedMatchStages: registry.suppressedMatchStages !== undefined,
-          suppressedMatchStages: registry.suppressedMatchStages ?? [],
-        },
-      ];
-      return toNeo4jResult(rows);
-    }
-    if (cypher.includes('MATCH (s:RepoSnapshot')) {
-      rows = Object.entries(registry.repoSnapshots)
-        .map(([repoPath, snapshot], ordinal) => ({
-          repoPath,
-          indexedAt: snapshot.indexedAt,
-          lastCommit: snapshot.lastCommit,
-          ordinal,
-        }))
-        .reverse();
-      return toNeo4jResult(rows);
-    }
-    if (cypher.includes('MATCH (s:Service')) {
-      rows = (registry.services ?? [])
-        .map((service, ordinal) => ({
-          serviceName: service.serviceName,
-          displayName: service.displayName,
-          repo: service.repo,
-          service: service.service ?? null,
-          source: service.source ?? null,
-          ordinal,
-        }))
-        .reverse();
-      return toNeo4jResult(rows);
-    }
-    if (cypher.includes('ContractLink')) {
-      rows = registry.crossLinks
-        .map((link, ordinal) => ({
-          fromRepo: link.from.repo,
-          fromService: link.from.service ?? null,
-          fromSymbolUid: link.from.symbolUid,
-          fromFilePath: link.from.symbolRef.filePath,
-          fromSymbolName: link.from.symbolRef.name,
-          fromSymbolRefJson: JSON.stringify(link.from.symbolRef),
-          toRepo: link.to.repo,
-          toService: link.to.service ?? null,
-          toSymbolUid: link.to.symbolUid,
-          toFilePath: link.to.symbolRef.filePath,
-          toSymbolName: link.to.symbolRef.name,
-          toSymbolRefJson: JSON.stringify(link.to.symbolRef),
-          matchType: link.matchType,
-          confidence: link.confidence,
-          contractId: link.contractId,
-          linkFromRepo: link.from.repo,
-          linkToRepo: link.to.repo,
-          serviceName: link.serviceName ?? '',
-          type: link.type,
-          degraded: link.degraded === true ? true : null,
-          ordinal,
-        }))
-        .reverse();
-      return toNeo4jResult(rows);
-    }
-    if (cypher.includes('MATCH (c:Contract')) {
-      rows = registry.contracts
-        .map((contract, ordinal) => ({
-          contractId: contract.contractId,
-          type: contract.type,
-          role: contract.role,
-          repo: contract.repo,
-          service: contract.service ?? null,
-          symbolUid: contract.symbolUid,
-          filePath: contract.symbolRef.filePath,
-          symbolName: contract.symbolName,
-          symbolRefJson: JSON.stringify(contract.symbolRef),
-          metaJson: JSON.stringify(contract.meta),
-          confidence: contract.confidence,
-          ordinal,
-        }))
-        .reverse();
-      return toNeo4jResult(rows);
-    }
-    return toNeo4jResult(rows);
-  });
+  executeReadCypher.mockImplementation(async (cypher: string) =>
+    cypher.includes('AS snapshotRows') ? [toGroupAssociationRow(registry)] : [],
+  );
 };
 
 describe('Neo4j group association schema', () => {
@@ -948,27 +917,22 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
       nested: { a: 1 },
     });
 
-    expect(executeReadCypher).not.toHaveBeenCalled();
-    expect(withNeo4jSession).toHaveBeenCalledTimes(1);
-    expect(executeRead).toHaveBeenCalledTimes(1);
-    expect(readTxRun).toHaveBeenCalledTimes(5);
-    for (const [cypher, params] of readTxRun.mock.calls) {
-      expect(cypher).toContain('$groupName');
-      expect(params).toEqual({ groupName: 'shop' });
-      expect(cypher).not.toContain('shop');
-    }
-    const queries = readTxRun.mock.calls.map(([cypher]) => cypher);
-    expect(queries[0]).toContain('MATCH (g:Group');
-    expect(queries[1]).toContain('MATCH (s:RepoSnapshot');
-    expect(queries[1]).toContain('ORDER BY s.ordinal ASC');
-    expect(queries[2]).toContain('MATCH (s:Service');
-    expect(queries[2]).toContain('ORDER BY s.ordinal ASC');
-    expect(queries[3]).toContain('MATCH (c:Contract');
-    expect(queries[3]).toContain('ORDER BY c.ordinal ASC');
-    expect(queries[4]).toContain('ContractLink');
-    expect(queries[4]).toContain('consumer.groupName = $groupName');
-    expect(queries[4]).toContain('provider.groupName = $groupName');
-    expect(queries[4]).toContain('ORDER BY l.ordinal ASC');
+    expect(withNeo4jSession).not.toHaveBeenCalled();
+    expect(executeReadCypher).toHaveBeenCalledTimes(1);
+    const [cypher, params] = executeReadCypher.mock.calls[0];
+    expect(cypher).toContain('MATCH (g:Group {groupName: $groupName})');
+    expect(cypher).toContain('OPTIONAL MATCH (g)-[:HAS_SNAPSHOT]->');
+    expect(cypher).toContain('OPTIONAL MATCH (g)-[:HAS_SERVICE]->');
+    expect(cypher).toContain('OPTIONAL MATCH (g)-[:HAS_CONTRACT]->(c:Contract)');
+    expect(cypher).toContain('AS snapshotRows');
+    expect(cypher).toContain('AS serviceRows');
+    expect(cypher).toContain('AS contractRows');
+    expect(cypher).toContain('AS linkRows');
+    expect(cypher).toContain('consumer.groupName = $groupName');
+    expect(cypher).toContain('provider.groupName = $groupName');
+    expect(cypher).toContain('$groupName');
+    expect(params).toEqual({ groupName: 'shop' });
+    expect(cypher).not.toContain('shop');
   });
 
   it('preserves unreadable/suppressed tri-state and omits empty services', async () => {
@@ -992,20 +956,22 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
       suppressedMatchStages: [],
     });
 
-    readTxRun.mockImplementation(async (cypher: string) =>
-      toNeo4jResult(
-        cypher.includes('MATCH (g:Group')
-          ? [
-              {
-                ...base,
-                hasUnreadableRepos: false,
-                unreadableRepos: [],
-                hasSuppressedMatchStages: false,
-                suppressedMatchStages: [],
-              },
-            ]
-          : [],
-      ),
+    executeReadCypher.mockImplementation(async (cypher: string) =>
+      cypher.includes('AS snapshotRows')
+        ? [
+            {
+              ...base,
+              hasUnreadableRepos: false,
+              unreadableRepos: [],
+              hasSuppressedMatchStages: false,
+              suppressedMatchStages: [],
+              snapshotRows: [],
+              serviceRows: [],
+              contractRows: [],
+              linkRows: [],
+            },
+          ]
+        : [],
     );
 
     const unrecorded = await readGroupAssociation('tri');
@@ -1016,20 +982,22 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
     expect(unrecorded?.unreadableRepos).toBeUndefined();
     expect(unrecorded?.suppressedMatchStages).toBeUndefined();
 
-    readTxRun.mockImplementation(async (cypher: string) =>
-      toNeo4jResult(
-        cypher.includes('MATCH (g:Group')
-          ? [
-              {
-                ...base,
-                hasUnreadableRepos: true,
-                unreadableRepos: [],
-                hasSuppressedMatchStages: true,
-                suppressedMatchStages: [],
-              },
-            ]
-          : [],
-      ),
+    executeReadCypher.mockImplementation(async (cypher: string) =>
+      cypher.includes('AS snapshotRows')
+        ? [
+            {
+              ...base,
+              hasUnreadableRepos: true,
+              unreadableRepos: [],
+              hasSuppressedMatchStages: true,
+              suppressedMatchStages: [],
+              snapshotRows: [],
+              serviceRows: [],
+              contractRows: [],
+              linkRows: [],
+            },
+          ]
+        : [],
     );
 
     const measuredEmpty = await readGroupAssociation('tri');
@@ -1067,50 +1035,50 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
     );
     expect('service' in contractCall?.[1].contracts[0]).toBe(false);
 
-    readTxRun.mockImplementation(async (cypher: string) => {
-      let rows: Array<Record<string, any>> = [];
-      if (cypher.includes('MATCH (g:Group')) {
-        rows = [
-          {
-            version: 3,
-            generatedAt: registry.generatedAt,
-            missingRepos: [],
-            hasUnreadableRepos: false,
-            unreadableRepos: [],
-            hasSuppressedMatchStages: false,
-            suppressedMatchStages: [],
-          },
-        ];
-      } else if (cypher.includes('MATCH (c:Contract')) {
-        rows = [
-          {
-            contractId: contract.contractId,
-            type: contract.type,
-            role: contract.role,
-            repo: contract.repo,
-            service: null,
-            symbolUid: contract.symbolUid,
-            filePath: contract.symbolRef.filePath,
-            symbolName: contract.symbolName,
-            symbolRefJson: JSON.stringify(contract.symbolRef),
-            metaJson: JSON.stringify(contract.meta),
-            confidence: contract.confidence,
-            ordinal: 0,
-          },
-        ];
-      }
-      return toNeo4jResult(rows);
-    });
+    executeReadCypher.mockImplementation(async (cypher: string) =>
+      cypher.includes('AS snapshotRows')
+        ? [
+            {
+              version: 3,
+              generatedAt: registry.generatedAt,
+              missingRepos: [],
+              hasUnreadableRepos: false,
+              unreadableRepos: [],
+              hasSuppressedMatchStages: false,
+              suppressedMatchStages: [],
+              snapshotRows: [],
+              serviceRows: [],
+              contractRows: [
+                {
+                  contractId: contract.contractId,
+                  type: contract.type,
+                  role: contract.role,
+                  repo: contract.repo,
+                  service: null,
+                  symbolUid: contract.symbolUid,
+                  filePath: contract.symbolRef.filePath,
+                  symbolName: contract.symbolName,
+                  symbolRefJson: JSON.stringify(contract.symbolRef),
+                  metaJson: JSON.stringify(contract.meta),
+                  confidence: contract.confidence,
+                  ordinal: 0,
+                },
+              ],
+              linkRows: [],
+            },
+          ]
+        : [],
+    );
 
     const result = await readGroupAssociation('minimal');
     expect(result).toStrictEqual(registry);
     expect('service' in (result?.contracts[0] ?? {})).toBe(false);
     expect(result?.contracts[0].meta).toEqual(contract.meta);
 
-    readTxRun.mockReset();
-    readTxRun.mockResolvedValueOnce(toNeo4jResult([]));
+    executeReadCypher.mockReset();
+    executeReadCypher.mockResolvedValueOnce([]);
     await expect(readGroupAssociation('ghost')).resolves.toBeNull();
-    expect(readTxRun).toHaveBeenCalledTimes(1);
+    expect(executeReadCypher).toHaveBeenCalledTimes(1);
 
     executeReadCypher.mockReset();
     executeReadCypher.mockResolvedValueOnce([]);
@@ -1181,6 +1149,200 @@ describe('readGroupAssociation and groupAssociationMeta', () => {
     expect(cleanMeta?.version).toBe(BRIDGE_SCHEMA_VERSION);
     expect(cleanMeta?.pairedWithDatabase).toBe(true);
     expect(cleanMeta?.repoListsUnreadable).toBe(false);
+  });
+});
+
+describe('openGroupAssociationSnapshot memory projection', () => {
+  const makeSnapshotRow = (overrides: Record<string, any> = {}): Record<string, any> => {
+    const link = (patch: Record<string, any> = {}): Record<string, any> => ({
+      consumerRepo: 'app/web',
+      consumerRole: 'consumer',
+      consumerSymbolUid: 'Method:c1',
+      consumerFilePath: 'src/c1.ts',
+      consumerType: 'http',
+      providerRepo: 'app/api',
+      providerRole: 'provider',
+      providerSymbolUid: 'Method:p1',
+      providerFilePath: 'src/p1.ts',
+      providerSymbolName: 'p1',
+      providerType: 'http',
+      matchType: 'exact',
+      confidence: 0.8,
+      contractId: 'c::a',
+      serviceName: 'api',
+      ...patch,
+    });
+    return {
+      version: 2,
+      generatedAt: '2026-12-19T10:00:00.000Z',
+      missingRepos: ['app/missing'],
+      hasUnreadableRepos: true,
+      unreadableRepos: ['app/bad'],
+      hasSuppressedMatchStages: true,
+      suppressedMatchStages: ['wildcard'],
+      snapshotLinks: [
+        link(),
+        link({ confidence: 0.9, contractId: 'c::b' }),
+        link({ confidence: 0.9, contractId: 'c::a2' }),
+        link({
+          providerRepo: 'app/other',
+          providerSymbolUid: 'Method:p3',
+          providerFilePath: 'src/p3.ts',
+          providerSymbolName: 'p3',
+          confidence: 0.95,
+          contractId: 'c::c',
+          serviceName: 'other',
+        }),
+        link({
+          consumerRole: 'provider',
+          providerSymbolUid: 'Method:p2',
+          providerFilePath: 'src/p2.ts',
+          providerSymbolName: 'p2',
+          confidence: 0.99,
+          contractId: 'c::e',
+        }),
+        link({
+          consumerSymbolUid: 'Method:c2',
+          consumerFilePath: 'src/c2.ts',
+          providerSymbolUid: 'Method:p4',
+          providerFilePath: 'src/p4.ts',
+          providerSymbolName: 'p4',
+          providerRole: 'consumer',
+          confidence: 0.99,
+          contractId: 'c::f',
+        }),
+      ],
+      ...overrides,
+    };
+  };
+
+  it('单条查询读取并保留方向/角色过滤、排序、limit 与幂等 close', async () => {
+    executeReadCypher.mockResolvedValueOnce([makeSnapshotRow()]);
+
+    const snapshot = await openGroupAssociationSnapshot('shop');
+    if (!snapshot) throw new Error('expected snapshot');
+
+    expect(executeReadCypher).toHaveBeenCalledTimes(1);
+    const [cypher, params] = executeReadCypher.mock.calls[0];
+    expect(cypher).toContain('MATCH (g:Group {groupName: $groupName})');
+    expect(cypher).toContain('ContractLink');
+    expect(cypher).toContain('AS snapshotLinks');
+    expect(cypher).toContain('consumer.groupName = $groupName');
+    expect(cypher).toContain('provider.groupName = $groupName');
+    expect(cypher).not.toContain('shop');
+    expect(params).toEqual({ groupName: 'shop' });
+    expect(snapshot.meta).toMatchObject({
+      version: BRIDGE_SCHEMA_VERSION,
+      generatedAt: '2026-12-19T10:00:00.000Z',
+      missingRepos: ['app/missing'],
+      unreadableRepos: ['app/bad'],
+      suppressedMatchStages: ['wildcard'],
+      pairedWithDatabase: true,
+      repoListsUnreadable: false,
+    });
+
+    const downstream = await snapshot.queryNeighbors({
+      localRepo: 'app/web',
+      uids: ['Method:c1', 'Method:c2'],
+      direction: 'downstream',
+    });
+    expect(downstream.map((row) => row.contractId)).toEqual([
+      'c::f',
+      'c::c',
+      'c::a2',
+      'c::b',
+      'c::a',
+    ]);
+    expect(downstream[0]).toMatchObject({
+      neighborRepo: 'app/api',
+      neighborUid: 'Method:p4',
+      neighborFilePath: 'src/p4.ts',
+      contractType: 'http',
+      serviceName: 'api',
+    });
+
+    const downstreamC1 = await snapshot.queryNeighbors({
+      localRepo: 'app/web',
+      uids: ['Method:c1'],
+      direction: 'downstream',
+    });
+    expect(downstreamC1.map((row) => row.contractId)).toEqual([
+      'c::c',
+      'c::a2',
+      'c::b',
+      'c::a',
+    ]);
+    expect(downstreamC1.map((row) => row.neighborUid)).toEqual([
+      'Method:p3',
+      'Method:p1',
+      'Method:p1',
+      'Method:p1',
+    ]);
+    expect(downstreamC1[0]).toMatchObject({ neighborRepo: 'app/other', serviceName: 'other' });
+
+    const upstream = await snapshot.queryNeighbors({
+      localRepo: 'app/api',
+      uids: ['Method:p1', 'Method:p2', 'Method:p4'],
+      direction: 'upstream',
+    });
+    expect(upstream.map((row) => row.contractId)).toEqual([
+      'c::e',
+      'c::a2',
+      'c::b',
+      'c::a',
+    ]);
+    expect(upstream.map((row) => row.neighborUid)).toEqual([
+      'Method:c1',
+      'Method:c1',
+      'Method:c1',
+      'Method:c1',
+    ]);
+
+    const crossings = await snapshot.queryCrossings('app/web', 3);
+    expect(crossings.map((row) => row.contractId)).toEqual(['c::c', 'c::a2', 'c::b']);
+    expect(crossings[0]).toMatchObject({
+      consumerUid: 'Method:c1',
+      providerUid: 'Method:p3',
+      consumerFile: 'src/c1.ts',
+      providerFile: 'src/p3.ts',
+      providerRepo: 'app/other',
+      providerName: 'p3',
+      contractType: 'http',
+      serviceName: 'other',
+    });
+    const allCrossings = await snapshot.queryCrossings('app/web', 10);
+    expect(allCrossings.map((row) => row.contractId)).toEqual([
+      'c::c',
+      'c::a2',
+      'c::b',
+      'c::a',
+    ]);
+    await expect(
+      snapshot.queryNeighbors({
+        localRepo: 'app/web',
+        uids: [],
+        direction: 'downstream',
+      }),
+    ).resolves.toEqual([]);
+    await expect(
+      snapshot.queryNeighbors({
+        localRepo: 'app/web',
+        uids: ['Method:c1'],
+        direction: 'sideways' as any,
+      }),
+    ).rejects.toThrow(/direction/);
+    await expect(snapshot.queryCrossings('   ', 10)).rejects.toThrow(/fromRepo/);
+    await expect(snapshot.queryCrossings('app/web', 0)).rejects.toThrow(/limit/);
+
+    expect(executeReadCypher).toHaveBeenCalledTimes(1);
+    await snapshot.close();
+    await snapshot.close();
+    expect(executeReadCypher).toHaveBeenCalledTimes(1);
+
+    executeReadCypher.mockReset();
+    executeReadCypher.mockResolvedValueOnce([]);
+    await expect(openGroupAssociationSnapshot('ghost')).resolves.toBeNull();
+    expect(executeReadCypher).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1392,7 +1554,6 @@ describe('errors and input validation', () => {
     expect(executeReadCypher).not.toHaveBeenCalled();
     expect(withNeo4jSession).not.toHaveBeenCalled();
     expect(txRun).not.toHaveBeenCalled();
-    expect(readTxRun).not.toHaveBeenCalled();
   });
 
   it('wraps Neo4j failures with group context and redacts credentials', async () => {
@@ -1401,7 +1562,6 @@ describe('errors and input validation', () => {
       'auth failed bolt://neo4j:env-top-secret@localhost:7687 Authorization: Bearer token-abc-123 password=env-top-secret',
     );
     executeReadCypher.mockRejectedValue(failure);
-    readTxRun.mockRejectedValue(failure);
 
     const operations: Array<() => Promise<unknown>> = [
       () => readGroupAssociation('secure-group'),

@@ -8,7 +8,7 @@ import { sanitizeNeo4jError, sanitizeNeo4jErrorMessage } from '../neo4j/error-sa
 import type { GroupAssociationReadSnapshot } from '../neo4j/group-association-store.js';
 import type { BridgeHandle, BridgeMeta, ContractRegistry } from './types.js';
 
-/** 组关联查询来源：本地桥接图或持有同一只读快照的 Neo4j 组关联。 */
+/** 组关联查询来源：本地桥接图或打开时预加载到内存的 Neo4j 组关联快照。 */
 export type GroupAssociationSource =
   | { kind: 'local'; handle: BridgeHandle; meta: BridgeMeta }
   | {
@@ -74,8 +74,8 @@ const unsyncedError = (groupName: string): string =>
   NO_GROUP_ASSOCIATION_ERROR(groupName);
 
 /**
- * 打开组关联来源：本地模式沿用 ensureBridgeReady；Neo4j 模式打开只读快照，
- * 不触碰本地 bridge.lbug/meta.json。
+ * 打开组关联来源：本地模式沿用 ensureBridgeReady；Neo4j 模式以单条 Cypher
+ * 预加载内存快照，不触碰本地 bridge.lbug/meta.json。
  */
 export async function openGroupAssociation(
   groupName: string,
@@ -186,7 +186,7 @@ export async function queryAssociationCrossingsFrom(
   ) as AssociationCrossingRow[];
 }
 
-/** 关闭组关联来源：本地释放 bridge 句柄；Neo4j 释放只读快照事务与会话。 */
+/** 关闭组关联来源：本地释放 bridge 句柄；Neo4j 内存快照无持有资源，close 为空操作。 */
 export async function closeGroupAssociation(source: GroupAssociationSource): Promise<void> {
   if (source.kind === 'local') {
     const { closeBridgeDb } = await import('./bridge-db.js');

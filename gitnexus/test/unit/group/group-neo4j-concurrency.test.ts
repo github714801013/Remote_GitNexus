@@ -10,11 +10,7 @@ const mocks = vi.hoisted(() => {
     state,
     withNeo4jSession: vi.fn(async (work: (session: any) => Promise<unknown>) => {
       if (!state.engine) throw new Error('fake Neo4j engine is not installed');
-      return await work(state.engine.session);
-    }),
-    openNeo4jReadSession: vi.fn(() => {
-      if (!state.engine) throw new Error('fake Neo4j engine is not installed');
-      return state.engine.session;
+      return await state.engine.withSession(work);
     }),
     getNeo4jDriver: vi.fn(),
     closeNeo4j: vi.fn(async () => undefined),
@@ -22,17 +18,17 @@ const mocks = vi.hoisted(() => {
 });
 
 interface FakeEngineLike {
-  session: any;
+  withSession<T>(work: (session: any) => Promise<T>): Promise<T>;
 }
 
 vi.mock('../../../src/core/neo4j/driver.js', () => ({
   withNeo4jSession: mocks.withNeo4jSession,
-  openNeo4jReadSession: mocks.openNeo4jReadSession,
   getNeo4jDriver: mocks.getNeo4jDriver,
   closeNeo4j: mocks.closeNeo4j,
 }));
 
 import {
+  openGroupAssociationSnapshot,
   queryAssociationCrossingsFrom,
   queryAssociationNeighborRows,
   readGroupAssociation,
@@ -79,10 +75,8 @@ type QueryKind =
   | 'contracts'
   | 'links'
   | 'readGroup'
-  | 'readSnapshots'
-  | 'readServices'
-  | 'readContracts'
-  | 'readLinks'
+  | 'readAssociation'
+  | 'readSnapshot'
   | 'readNeighbors'
   | 'readCrossings';
 
@@ -117,13 +111,11 @@ const kindOf = (cypher: string): QueryKind => {
   if (cypher.includes('UNWIND $services')) return 'services';
   if (cypher.includes('UNWIND $contracts')) return 'contracts';
   if (cypher.includes('UNWIND $links')) return 'links';
+  if (cypher.includes('AS snapshotRows')) return 'readAssociation';
+  if (cypher.includes('AS snapshotLinks')) return 'readSnapshot';
   if (cypher.includes('RETURN g.version AS version')) return 'readGroup';
-  if (cypher.includes('s:RepoSnapshot')) return 'readSnapshots';
-  if (cypher.includes('s:Service')) return 'readServices';
-  if (cypher.includes('c:Contract {groupName')) return 'readContracts';
   if (cypher.includes('AS neighborRepo')) return 'readNeighbors';
   if (cypher.includes('AS consumerUid')) return 'readCrossings';
-  if (cypher.includes('ContractLink')) return 'readLinks';
   throw new Error(`fake engine: unexpected Cypher ${cypher.slice(0, 100)}`);
 };
 
@@ -165,17 +157,16 @@ const linkEndpointRows = (
 };
 
 /**
- * 内存版 Neo4j 事务替身：写事务在提交前只修改 staged 副本，提交时按组原子替换；
- * 读事务从开始时刻的已提交快照读取，从而模拟真实 Neo4j 的隔离与回滚语义。
+ * 内存版 Neo4j 替身：写事务在提交前只修改 staged 副本，提交时按组原子替换；
+ * 读语句在语句开始时捕获已提交视图，模拟 READ COMMITTED 的语句级可见性
+ * （同一读事务内，语句之间提交的数据对后续语句可见）。
  */
 class FakeEngine {
   private committed = new Map<string, GroupState>();
   private seq = 0;
   runInterceptor?: (info: RunInfo) => void | Promise<void>;
   readonly ops: RunInfo[] = [];
-  sessionCloseCount = 0;
-  rollbackCount = 0;
-  commitCount = 0;
+  openSessions = 0;
 
   private cloneCommitted(): Map<string, GroupState> {
     const view = new Map<string, GroupState>();
@@ -184,29 +175,11 @@ class FakeEngine {
   }
 
   readonly session = {
-    close: async (): Promise<void> => {
-      this.sessionCloseCount += 1;
-    },
-    beginTransaction: async (): Promise<any> => {
-      const txId = `tx-${++this.seq}`;
-      const view = this.cloneCommitted();
-      return {
-        run: async (cypher: string, params: Row = {}) =>
-          this.runQuery(txId, 'read', cypher, params, view, new Set()),
-        rollback: async (): Promise<void> => {
-          this.rollbackCount += 1;
-        },
-        commit: async (): Promise<void> => {
-          this.commitCount += 1;
-        },
-      };
-    },
     executeRead: async (work: (tx: any) => Promise<unknown>): Promise<unknown> => {
       const txId = `tx-${++this.seq}`;
-      const view = this.cloneCommitted();
       const tx = {
         run: async (cypher: string, params: Row = {}) =>
-          this.runQuery(txId, 'read', cypher, params, view, new Set()),
+          this.runQuery(txId, 'read', cypher, params, new Map(), new Set()),
       };
       return await work(tx);
     },
@@ -235,6 +208,15 @@ class FakeEngine {
     },
   };
 
+  async withSession<T>(work: (session: any) => Promise<T>): Promise<T> {
+    this.openSessions += 1;
+    try {
+      return await work(this.session);
+    } finally {
+      this.openSessions -= 1;
+    }
+  }
+
   private async runQuery(
     txId: string,
     mode: 'read' | 'write',
@@ -246,12 +228,14 @@ class FakeEngine {
     const kind = kindOf(cypher);
     const info: RunInfo = { txId, mode, kind, cypher, params };
     this.ops.push(info);
+    // 读取语句在语句开始时固定视图；拦截器模拟语句执行期间的并发提交。
+    const readView = mode === 'read' ? this.cloneCommitted() : stateMap;
     if (this.runInterceptor) await this.runInterceptor(info);
     if (mode === 'write') {
       this.applyWrite(kind, params, stateMap, touched);
       return { records: [] };
     }
-    const rows = this.readRows(kind, cypher, params, stateMap);
+    const rows = this.readRows(kind, cypher, params, readView);
     return { records: rows.map(toRecord) };
   }
 
@@ -317,11 +301,9 @@ class FakeEngine {
     if (kind === 'readGroup') {
       return state?.group ? [cloneRow(state.group)] : [];
     }
-    if (kind === 'readSnapshots') return byOrdinal(state?.snapshots ?? []).map(cloneRow);
-    if (kind === 'readServices') return byOrdinal(state?.services ?? []).map(cloneRow);
-    if (kind === 'readContracts') return byOrdinal(state?.contracts ?? []).map(cloneRow);
-    if (kind === 'readLinks') {
-      const rows = linkEndpointRows(state)
+    if (kind === 'readAssociation') {
+      if (!state?.group) return [];
+      const linkRows = linkEndpointRows(state)
         .map(({ link, from, to }) => ({
           fromRepo: from.repo,
           fromService: from.service ?? null,
@@ -346,7 +328,57 @@ class FakeEngine {
           degraded: link.degraded === true ? true : null,
         }))
         .sort((a, b) => numberOf(a.ordinal) - numberOf(b.ordinal));
-      return rows.map((row) => cloneRow(row));
+      return [
+        {
+          ...cloneRow(state.group),
+          snapshotRows: byOrdinal(state.snapshots).map(cloneRow),
+          serviceRows: byOrdinal(state.services).map((service) => ({
+            serviceName: service.serviceName,
+            displayName: service.displayName,
+            repo: service.repo,
+            service: service.service ?? null,
+            source: service.source ?? null,
+            ordinal: service.ordinal,
+          })),
+          contractRows: byOrdinal(state.contracts).map((contract) => ({
+            id: contract.id,
+            ordinal: contract.ordinal,
+            contractId: contract.contractId,
+            type: contract.type,
+            role: contract.role,
+            repo: contract.repo,
+            service: contract.service ?? null,
+            symbolUid: contract.symbolUid,
+            filePath: contract.filePath,
+            symbolName: contract.symbolName,
+            symbolRefJson: contract.symbolRefJson,
+            confidence: contract.confidence,
+            metaJson: contract.metaJson,
+          })),
+          linkRows,
+        },
+      ];
+    }
+    if (kind === 'readSnapshot') {
+      if (!state?.group) return [];
+      const snapshotLinks = linkEndpointRows(state).map(({ link, from, to }) => ({
+        consumerRepo: from.repo,
+        consumerRole: from.role,
+        consumerSymbolUid: from.symbolUid,
+        consumerFilePath: from.filePath,
+        consumerType: from.type,
+        providerRepo: to.repo,
+        providerRole: to.role,
+        providerSymbolUid: to.symbolUid,
+        providerFilePath: to.filePath,
+        providerSymbolName: to.symbolName,
+        providerType: to.type,
+        matchType: link.matchType,
+        confidence: link.confidence,
+        contractId: link.contractId,
+        serviceName: link.serviceName ?? '',
+      }));
+      return [{ ...cloneRow(state.group), snapshotLinks }];
     }
     if (kind === 'readNeighbors') {
       const localRepo = String(params.localRepo ?? '');
@@ -563,7 +595,6 @@ const writeGroupYaml = (home: string, name: string): void => {
 
 beforeEach(() => {
   mocks.withNeo4jSession.mockClear();
-  mocks.openNeo4jReadSession.mockClear();
   engine = new FakeEngine();
   mocks.state.engine = engine;
   tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-neo4j-concurrency-'));
@@ -836,13 +867,13 @@ describe('Neo4j 组关联并发替换与快照一致性', () => {
     });
   });
 
-  it('读取步骤之间同步事务提交时 readGroupAssociation 仍返回同一旧快照', async () => {
+  it('单条组合读取语句在同步事务于语句期间提交时仍返回完整旧快照', async () => {
     const oldReg = makeRegistry('read-old');
     await replaceGroupAssociation('shop', oldReg);
     const newReg = makeRegistry('read-new');
     let committedDuringRead = false;
     engine.runInterceptor = async (info) => {
-      if (info.mode !== 'read' || info.kind !== 'readSnapshots' || committedDuringRead) return;
+      if (info.mode !== 'read' || info.kind !== 'readAssociation' || committedDuringRead) return;
       committedDuringRead = true;
       await replaceGroupAssociation('shop', newReg);
     };
@@ -852,26 +883,51 @@ describe('Neo4j 组关联并发替换与快照一致性', () => {
     expect(committedDuringRead).toBe(true);
     expect(result).toStrictEqual(oldReg);
     const readOps = engine.ops.filter((op) => op.mode === 'read');
-    expect(readOps).toHaveLength(5);
-    expect(readOps.map((op) => op.kind)).toEqual([
-      'readGroup',
-      'readSnapshots',
-      'readServices',
-      'readContracts',
-      'readLinks',
-    ]);
-    expect(new Set(readOps.map((op) => op.txId)).size).toBe(1);
+    expect(readOps).toHaveLength(1);
+    expect(readOps.map((op) => op.kind)).toEqual(['readAssociation']);
+    expect(readOps[0].params).toEqual({ groupName: 'shop' });
+    expect(engine.openSessions).toBe(0);
     expect(await readGroupAssociation('shop')).toStrictEqual(newReg);
   });
 
-  it('openGroupAssociation 跨查询固定同一只读快照并在 close 时释放事务与会话', async () => {
+  it('FakeEngine 模拟 READ COMMITTED 语句级可见性：同一读事务内语句间提交对后续语句可见', async () => {
+    const oldReg = makeRegistry('stmt-old');
+    await replaceGroupAssociation('shop', oldReg);
+    const newReg = makeRegistry('stmt-new');
+
+    await mocks.withNeo4jSession(async (session) => {
+      await session.executeRead(async (tx) => {
+        const first = await tx.run(
+          'MATCH (g:Group {groupName: $groupName}) RETURN g.version AS version',
+          { groupName: 'shop' },
+        );
+        await replaceGroupAssociation('shop', newReg);
+        const second = await tx.run(
+          'MATCH (g:Group {groupName: $groupName}) RETURN g.version AS version',
+          { groupName: 'shop' },
+        );
+        expect(first.records[0].get('generatedAt')).toBe(oldReg.generatedAt);
+        expect(second.records[0].get('generatedAt')).toBe(newReg.generatedAt);
+      });
+    });
+    expect(engine.openSessions).toBe(0);
+  });
+
+  it('openGroupAssociation 打开时单次读取内存快照，后续查询不再访问数据库且 close 幂等', async () => {
     const oldReg = makeRegistry('snap-old');
     await replaceGroupAssociation('shop', oldReg);
     const newReg = makeRegistry('snap-new');
     const groupDir = path.join(tmpHome, 'groups', 'shop');
+    let committedDuringSnapshot = false;
+    engine.runInterceptor = async (info) => {
+      if (info.mode !== 'read' || info.kind !== 'readSnapshot' || committedDuringSnapshot) return;
+      committedDuringSnapshot = true;
+      await replaceGroupAssociation('shop', newReg);
+    };
 
     const source = await openGroupAssociation('shop', groupDir);
     if ('error' in source) throw new Error(source.error);
+    expect(committedDuringSnapshot).toBe(true);
     expect(source.kind).toBe('neo4j');
     expect(source.meta.generatedAt).toBe(oldReg.generatedAt);
 
@@ -883,9 +939,6 @@ describe('Neo4j 组关联并发替换与快照一致性', () => {
     expect(firstNeighbors).toHaveLength(1);
     expect(firstNeighbors[0].neighborUid).toBe('Method:provider-snap-old');
 
-    // 同步事务在两次查询之间提交，已打开的读取快照仍应看到完整旧数据。
-    await replaceGroupAssociation('shop', newReg);
-
     const secondNeighbors = await queryAssociationNeighbors(source, {
       localRepo: 'app/web',
       uids: ['Method:consumer-snap-new'],
@@ -896,24 +949,17 @@ describe('Neo4j 组关联并发替换与快照一致性', () => {
     expect(oldCrossings).toHaveLength(1);
     expect(oldCrossings[0].contractId).toContain('snap-old');
 
-    const snapshotReadOps = engine.ops.filter((op) => op.mode === 'read');
-    expect(snapshotReadOps).toHaveLength(4);
-    expect(snapshotReadOps.map((op) => op.kind)).toEqual([
-      'readGroup',
-      'readNeighbors',
-      'readNeighbors',
-      'readCrossings',
-    ]);
-    expect(new Set(snapshotReadOps.map((op) => op.txId)).size).toBe(1);
+    const readOps = engine.ops.filter((op) => op.mode === 'read');
+    expect(readOps).toHaveLength(1);
+    expect(readOps.map((op) => op.kind)).toEqual(['readSnapshot']);
+    expect(readOps[0].params).toEqual({ groupName: 'shop' });
+    expect(engine.openSessions).toBe(0);
 
-    const rollbacksBefore = engine.rollbackCount;
-    const closesBefore = engine.sessionCloseCount;
+    const opsBeforeClose = engine.ops.length;
     await closeGroupAssociation(source);
-    expect(engine.rollbackCount).toBe(rollbacksBefore + 1);
-    expect(engine.sessionCloseCount).toBe(closesBefore + 1);
     await closeGroupAssociation(source);
-    expect(engine.rollbackCount).toBe(rollbacksBefore + 1);
-    expect(engine.sessionCloseCount).toBe(closesBefore + 1);
+    expect(engine.ops).toHaveLength(opsBeforeClose);
+    expect(engine.openSessions).toBe(0);
 
     const reopened = await openGroupAssociation('shop', groupDir);
     if ('error' in reopened) throw new Error(reopened.error);
@@ -928,20 +974,36 @@ describe('Neo4j 组关联并发替换与快照一致性', () => {
     const newCrossings = await querySourceCrossings(reopened, 'app/web', 10);
     expect(newCrossings).toHaveLength(1);
     expect(newCrossings[0].contractId).toContain('snap-new');
+    const allReadOps = engine.ops.filter((op) => op.mode === 'read');
+    expect(allReadOps).toHaveLength(2);
+    expect(allReadOps.map((op) => op.kind)).toEqual(['readSnapshot', 'readSnapshot']);
     await closeGroupAssociation(reopened);
+    expect(engine.ops.filter((op) => op.mode === 'read')).toHaveLength(2);
+    expect(engine.openSessions).toBe(0);
   });
 
-  it('未同步组打开快照返回未同步错误并释放只读事务与会话', async () => {
-    const rollbacksBefore = engine.rollbackCount;
-    const closesBefore = engine.sessionCloseCount;
-
+  it('未同步组打开快照不遗留会话，首次读取异常包装脱敏错误', async () => {
     const missing = await openGroupAssociation(
       'ghost',
       path.join(tmpHome, 'groups', 'ghost'),
     );
 
     expect('error' in missing && missing.error).toContain('ghost');
-    expect(engine.rollbackCount).toBe(rollbacksBefore + 1);
-    expect(engine.sessionCloseCount).toBe(closesBefore + 1);
+    const ghostReadOps = engine.ops.filter((op) => op.mode === 'read');
+    expect(ghostReadOps).toHaveLength(1);
+    expect(ghostReadOps[0].kind).toBe('readSnapshot');
+    expect(ghostReadOps[0].params).toEqual({ groupName: 'ghost' });
+    expect(engine.openSessions).toBe(0);
+
+    engine.runInterceptor = async (info) => {
+      if (info.mode === 'read' && info.kind === 'readSnapshot') {
+        throw new Error('simulated read failure');
+      }
+    };
+    await expect(openGroupAssociationSnapshot('ghost')).rejects.toThrow(
+      /Failed to read Neo4j group association.*ghost.*simulated read failure/,
+    );
+    expect(engine.openSessions).toBe(0);
+    expect(engine.ops.filter((op) => op.mode === 'read')).toHaveLength(2);
   });
 });
