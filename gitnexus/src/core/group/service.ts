@@ -35,6 +35,8 @@ import { getDefaultGitnexusDir, getGroupDir, listGroups, readContractRegistry } 
 // native tree-sitter binding; a static import here puts all of that on MCP
 // server startup, which never syncs.
 import { logger } from '../logger.js';
+import { isNeo4jBackendEnabled } from '../neo4j/config.js';
+import { loadGroupRegistryForRead } from './association-source.js';
 import type {
   ContractRegistry,
   CrossLink,
@@ -315,6 +317,20 @@ function registryIdentifies(entries: RegistryEntry[], registryName: string): boo
     if (typeof entry.path !== 'string') return false;
     return registryPathEquals(canonicalizePath(entry.path), wantedPath);
   });
+}
+
+/** Neo4j 模式下 loadGroupRegistryForRead 仅在本地模式返回 null；此处兜底稳定错误。 */
+const NEO4J_GROUP_NOT_SYNCED_ERROR = (name: string): string =>
+  `No Neo4j group association for group "${name}". Run group_sync first.`;
+
+async function loadNeo4jGroupRegistry(
+  name: string,
+): Promise<
+  | { ok: true; registry: ContractRegistry; skippedCorrupt: number; suppressionUnreadable: boolean }
+  | { ok: false; error: string }
+> {
+  const loaded = await loadGroupRegistryForRead(name);
+  return loaded ?? { ok: false, error: NEO4J_GROUP_NOT_SYNCED_ERROR(name) };
 }
 
 async function loadContractRegistryResilient(
@@ -660,7 +676,9 @@ export class GroupService {
         throw err;
       }
     }
-    const loaded = await loadContractRegistryResilient(groupDir);
+    const loaded = isNeo4jBackendEnabled()
+      ? await loadNeo4jGroupRegistry(name)
+      : await loadContractRegistryResilient(groupDir);
     if (loaded.ok === false) {
       if (loaded.error.includes('No contracts.json')) {
         return { error: `No contracts.json for group "${name}". Run group_sync first.` };
@@ -789,6 +807,19 @@ export class GroupService {
       };
     }
 
+    if (isNeo4jBackendEnabled()) {
+      const loaded = await loadNeo4jGroupRegistry(name);
+      if (loaded.ok === false) {
+        return {
+          group: name,
+          target: target || uid,
+          service: servicePrefix,
+          error: loaded.error,
+          results: [],
+        };
+      }
+    }
+
     const memberEntries = Object.entries(config.repos).filter(([repoPath]) =>
       repoInSubgroup(repoPath, subgroup, subgroupExact),
     );
@@ -881,6 +912,11 @@ export class GroupService {
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
       throw err;
+    }
+
+    if (isNeo4jBackendEnabled()) {
+      const loaded = await loadNeo4jGroupRegistry(name);
+      if (loaded.ok === false) return { error: loaded.error };
     }
 
     const memberEntries = Object.entries(config.repos).filter(([repoPath]) =>
@@ -984,7 +1020,14 @@ export class GroupService {
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
       throw err;
     }
-    const registry = await readContractRegistry(groupDir);
+    let registry: ContractRegistry | null;
+    if (isNeo4jBackendEnabled()) {
+      const loaded = await loadNeo4jGroupRegistry(name);
+      if (loaded.ok === false) return { error: loaded.error };
+      registry = loaded.registry;
+    } else {
+      registry = await readContractRegistry(groupDir);
+    }
 
     /**
      * The STRICT global-registry read, deliberately — this is the one caller
