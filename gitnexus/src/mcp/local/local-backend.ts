@@ -975,6 +975,7 @@ function isBenignMissingTableError(err: unknown): boolean {
   );
 }
 
+// 仅将“缺少全文索引”归为可诊断降级，其余错误保留为非良性失败。
 function isNeo4jMissingFulltextIndexError(message: string): boolean {
   return /no such fulltext (?:schema )?index|fulltext index .* (?:does not exist|not found)/i.test(
     message,
@@ -5059,6 +5060,7 @@ export class LocalBackend {
       neo4jBackendEnabled,
     );
     const now = Date.now();
+    // 仅对符号级结果（nodeId 非空）应用文件时间权重，文件级结果保持旧排序语义。
     const weightedEntries = candidateEntries.map(([key, item]) => {
       if (!item.data?.nodeId) {
         return [key, item] as [string, { score: number; data: any }];

@@ -6,12 +6,15 @@ import { AUTO_GROUP_MATCHING_DEFAULTS } from './matching.js';
 import { getGroupDir } from './storage.js';
 import { readRegistryStrict } from '../../storage/repo-manager.js';
 
+/** 自动全局组的保留组名；仅在无显式 group.yaml 时自动生成。 */
 export const AUTO_GLOBAL_GROUP_NAME = 'global';
 
+// 显式配置文件存在时优先使用，且不再标记为自动组。
 function hasExplicitGroupConfig(groupDir: string): boolean {
   return fs.existsSync(path.join(groupDir, 'group.yaml'));
 }
 
+/** 判断指定组名是否由全局注册表自动生成。 */
 export function isAutoGlobalGroup(name: string, gitnexusDir: string): boolean {
   if (name !== AUTO_GLOBAL_GROUP_NAME) return false;
   return !hasExplicitGroupConfig(getGroupDir(gitnexusDir, name));

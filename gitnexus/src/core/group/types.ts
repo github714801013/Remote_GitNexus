@@ -12,6 +12,7 @@ export type ContractType =
 export type ManifestContractType = Exclude<ContractType, 'graphql'>;
 export type MatchType = 'exact' | 'manifest' | 'wildcard';
 export type ContractRole = 'provider' | 'consumer';
+/** 服务名解析来源：提供方按配置/模块/仓库名回退，消费方还可来自 Feign 声明。 */
 export type ServiceNameSource = 'spring.application.name' | 'module' | 'repo' | 'feign';
 
 /** 契约注册表中的服务节点摘要（规范化名 + 展示名 + 所在仓库/边界与来源）。 */

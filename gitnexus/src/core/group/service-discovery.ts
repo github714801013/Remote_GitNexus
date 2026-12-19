@@ -25,6 +25,7 @@ const yaml = _require('js-yaml') as {
   loadAll: (input: string, options?: unknown) => unknown[];
 };
 
+// 同一模块内按配置优先级取值：properties 先于 yml/yaml，application 先于 bootstrap。
 const CONFIG_PRIORITY: Readonly<Record<string, number>> = {
   'application.properties': 0,
   'bootstrap.properties': 1,
@@ -34,6 +35,7 @@ const CONFIG_PRIORITY: Readonly<Record<string, number>> = {
   'bootstrap.yaml': 5,
 };
 
+// 跳过依赖、构建产物与 IDE 目录，避免把外部模板配置误当成本仓库服务名。
 const EXCLUDED_DIRS = new Set([
   'node_modules',
   'target',
@@ -51,6 +53,7 @@ const EXCLUDED_DIRS = new Set([
   'obj',
 ]);
 
+// 含占位符、SpEL 或 Maven 过滤标记的值无法静态确定，按未解析处理。
 const UNRESOLVED_VALUE = /\$\{|#\{|@[^@\s]+@/;
 const SERVICE_NAME_SOURCES: ReadonlySet<string> = new Set([
   'spring.application.name',
@@ -197,6 +200,7 @@ function parseConfigFile(filePath: string): ParsedConfig {
     : parseYamlConfig(content);
 }
 
+// 仅接受仓库内的真实常规文件，防止路径穿越与符号链接越界读取仓库外配置。
 function safeRelativePath(repoRoot: string, repoRealRoot: string, file: string): string | null {
   const raw = file.trim();
   if (!raw) return null;
@@ -246,6 +250,7 @@ function discoverConfigFiles(repoRoot: string): string[] {
   return out;
 }
 
+// 以 /src/main/resources/ 为模块边界；非标准布局回退到配置文件所在目录。
 function moduleRootOf(relPosix: string): string {
   const marker = '/src/main/resources/';
   const idx = relPosix.indexOf(marker);
@@ -311,6 +316,7 @@ export function extractSpringApplicationNames(
   return result;
 }
 
+/** 提供方服务名解析结果：服务名与其来源（配置/模块/仓库名）。 */
 export interface ProviderServiceResolution {
   serviceName?: string;
   serviceNameSource?: ServiceNameSource;

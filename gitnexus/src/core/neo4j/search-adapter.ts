@@ -5,6 +5,7 @@ import type { Neo4jSemanticSearchResult } from './embedding-adapter.js';
 import { escapeNeo4jFulltextQuery } from './fulltext-query.js';
 import { executeReadCypher } from './read-adapter.js';
 
+/** 批量 BM25 查询行，字段形状与既有逐索引结果保持一致。 */
 export interface Neo4jBm25SearchRow {
   id: string;
   name: string;
@@ -33,6 +34,10 @@ RETURN node.id AS id,
        score AS score`,
 ).join('\nUNION ALL\n');
 
+/**
+ * 单次只读查询检索全部全文索引并按 repoId 过滤，按 score 降序截断到 limit。
+ * 每索引取 max(limit*20, 200) 条以降低跨仓库过滤造成的候选损失。
+ */
 export const bm25SearchNeo4j = async (
   repoId: string,
   query: string,
@@ -59,6 +64,7 @@ export const bm25SearchNeo4j = async (
     .slice(0, boundedLimit);
 };
 
+// 向量召回窗口：首窗 max(200, limit*20)，命中不足时再逐级扩展到 1000/2500/5000。
 const MIN_VECTOR_WINDOW = 200;
 const VECTOR_WINDOW_MULTIPLIER = 20;
 const EXTRA_VECTOR_WINDOWS = [1000, 2500, 5000] as const;
@@ -123,6 +129,10 @@ const mapVectorRecord = (record: any): Neo4jSemanticSearchResult => {
   };
 };
 
+/**
+ * 在单个只读 session 内按递增窗口查询向量索引，目标仓库命中达到 limit 即提前停止。
+ * 结果保持既有 Neo4jSemanticSearchResult 字段形状与分数阈值约束。
+ */
 export const semanticSearchNeo4jAdaptive = async (
   repoId: string,
   queryVector: number[],

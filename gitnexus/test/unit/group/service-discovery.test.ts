@@ -121,6 +121,28 @@ describe('extractSpringApplicationNames', () => {
     expect(names.get('boot')).toBe('boot-props');
   });
 
+  it('扁平键与嵌套键冲突、多文档冲突时未解析；多文档一致或扁平键可解析', () => {
+    write(
+      'conflict-flat/src/main/resources/application.yml',
+      'spring.application.name: flat\nspring:\n  application:\n    name: nested\n',
+    );
+    write(
+      'conflict-doc/src/main/resources/application.yml',
+      'spring:\n  application:\n    name: first\n---\nspring:\n  application:\n    name: second\n',
+    );
+    write(
+      'same-doc/src/main/resources/application.yml',
+      'spring.application.name: same\n---\nspring:\n  application:\n    name: same\n',
+    );
+    write('flat/src/main/resources/application.yml', 'spring.application.name: flat-ok\n');
+
+    const names = extractSpringApplicationNames(tmpDir);
+    expect(names.has('conflict-flat')).toBe(false);
+    expect(names.has('conflict-doc')).toBe(false);
+    expect(names.get('same-doc')).toBe('same');
+    expect(names.get('flat')).toBe('flat-ok');
+  });
+
   it('按传入文件列表解析，并拒绝越界路径与未经授权的仓库外文件', () => {
     write('svc/src/main/resources/application.properties', 'spring.application.name=inside\n');
     const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-outside-'));

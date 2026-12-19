@@ -34,6 +34,7 @@ const parseDirtyPaths = (porcelain: string): Set<string> => {
   return dirty;
 };
 
+// 未跟踪、已修改或已暂存文件的工作区时间可能晚于最后一次提交，必须回退 mtime。
 const collectDirtyPaths = async (repoPath: string): Promise<Set<string>> => {
   const { stdout } = await execFileAsync(
     'git',

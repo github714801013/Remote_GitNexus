@@ -142,6 +142,24 @@ describe('collectFileCommitTimes 文件最后提交时间采集', () => {
     expect([...times.keys()].every((key) => !key.includes('\\'))).toBe(true);
   });
 
+  it('忽略越界、盘符与空路径，并去重等价仓库相对路径', async () => {
+    const repo = makeTempDir('gwd-recency-invalid-paths-');
+    initGitRepo(repo);
+    writeFile(repo, 'src/a.ts', 'export const a = 1;\n');
+    commitAllAt(repo, '2026-05-01T00:00:00Z', 'base');
+
+    const times = await collectFileCommitTimes(repo, [
+      'src/a.ts',
+      './src/a.ts',
+      '../outside.ts',
+      'C:/abs.ts',
+      '',
+    ]);
+
+    expect([...times.keys()]).toEqual(['src/a.ts']);
+    expect(times.get('src/a.ts')).toBe(Date.parse('2026-05-01T00:00:00Z'));
+  });
+
   it('无 .git 目录时整体回退 mtime 且不抛错，单文件 stat 失败跳过', async () => {
     const dir = makeTempDir('gwd-recency-nogit-');
     const filePath = writeFile(dir, 'src/a.ts', 'export const a = 1;\n');

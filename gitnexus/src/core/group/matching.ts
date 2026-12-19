@@ -49,6 +49,7 @@ export const AUTO_GROUP_MATCHING_DEFAULTS: Pick<
   exclude_links_param_only_paths: true,
 };
 
+/** 生成契约噪声过滤器：按配置忽略健康检查路径与纯参数路径。 */
 export function buildNoisyContractFilter(
   matchingConfig?: MatchingConfig,
 ): (contractId: string) => boolean {

@@ -61,6 +61,17 @@ describe('代码版本时间权重纯函数', () => {
     expect(Number.isFinite(applyRecencyWeight(0.7, 1, NOW))).toBe(true);
   });
 
+  it('baseScore 非有限时原样返回，不叠加时间因子', () => {
+    const lastCommitAt = NOW - 10 * DAY;
+    expect(applyRecencyWeight(Number.NaN, lastCommitAt, NOW)).toBeNaN();
+    expect(applyRecencyWeight(Number.POSITIVE_INFINITY, lastCommitAt, NOW)).toBe(
+      Number.POSITIVE_INFINITY,
+    );
+    expect(applyRecencyWeight(Number.NEGATIVE_INFINITY, lastCommitAt, NOW)).toBe(
+      Number.NEGATIVE_INFINITY,
+    );
+  });
+
   it('now 可选，省略时使用当前时钟', () => {
     const fixedNow = 1_800_000_000_000;
     vi.spyOn(Date, 'now').mockReturnValue(fixedNow);

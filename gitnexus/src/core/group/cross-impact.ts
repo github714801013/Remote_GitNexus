@@ -132,6 +132,7 @@ function parseDirection(raw: unknown): 'upstream' | 'downstream' | null {
   return null;
 }
 
+/** 将 crossDepth 归一为 [1, MAX_CROSS_DEPTH]；非数字使用默认值，超上限时附加告警。 */
 export function clampCrossDepth(raw: unknown): { depth: number; warning?: string } {
   const n =
     typeof raw === 'number' && Number.isFinite(raw) ? Math.floor(raw) : DEFAULT_CROSS_DEPTH;
