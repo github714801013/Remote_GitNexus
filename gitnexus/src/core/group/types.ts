@@ -260,7 +260,7 @@ export interface GroupImpactResult {
   /** Present when local impact or fan-out stopped early (timeout, graph cap, etc.). */
   truncationReason?: GroupImpactTruncationReason;
   /**
-   * Human-readable note when `crossDepth` was clamped (e.g. multi-hop not implemented yet).
+   * Human-readable note when `crossDepth` exceeded the supported maximum and was clamped.
    */
   crossDepthWarning?: string;
 }
@@ -296,6 +296,11 @@ export interface CrossRepoImpact {
   };
   by_depth: Record<string, unknown[]>;
   affected_processes: string[];
+  /**
+   * 该跨仓条目所处的边界深度（1-based，从本地仓库出发的第一条 ContractLink 为 1）。
+   * 可选以保持对既有调用方与旧序列化结果的兼容。
+   */
+  boundaryDepth?: number;
   /**
    * Present when the bridge proves a repository boundary but the far endpoint
    * has no graph symbol, so local fan-out cannot be attempted. Omitted for

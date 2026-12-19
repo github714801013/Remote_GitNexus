@@ -63,7 +63,22 @@ describe('cross-impact', () => {
     if (r.ok === false) expect(r.error).toContain('direction');
   });
 
+  it('test_validateGroupImpactParams_defaults_crossDepth_to_3', () => {
+    const r = validateGroupImpactParams({
+      name: 'g',
+      repo: 'a',
+      target: 't',
+      direction: 'upstream',
+    });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.crossDepth).toBe(3);
+      expect(r.crossDepthWarning).toBeUndefined();
+    }
+  });
+
   it('test_validateGroupImpactParams_clamps_crossDepth_and_warns', () => {
+    expect(MAX_SUPPORTED_CROSS_DEPTH).toBe(10);
     const r = validateGroupImpactParams({
       name: 'g',
       repo: 'a',
@@ -73,9 +88,30 @@ describe('cross-impact', () => {
     });
     expect(r.ok).toBe(true);
     if (r.ok) {
-      expect(r.crossDepth).toBe(MAX_SUPPORTED_CROSS_DEPTH);
+      expect(r.crossDepth).toBe(10);
       expect(r.crossDepthWarning).toBeDefined();
     }
+    const atMax = validateGroupImpactParams({
+      name: 'g',
+      repo: 'a',
+      target: 't',
+      direction: 'upstream',
+      crossDepth: 10,
+    });
+    expect(atMax.ok).toBe(true);
+    if (atMax.ok) {
+      expect(atMax.crossDepth).toBe(10);
+      expect(atMax.crossDepthWarning).toBeUndefined();
+    }
+    const belowOne = validateGroupImpactParams({
+      name: 'g',
+      repo: 'a',
+      target: 't',
+      direction: 'upstream',
+      crossDepth: 0,
+    });
+    expect(belowOne.ok).toBe(true);
+    if (belowOne.ok) expect(belowOne.crossDepth).toBe(1);
   });
 
   it('test_validateGroupImpactParams_default_timeout', () => {
