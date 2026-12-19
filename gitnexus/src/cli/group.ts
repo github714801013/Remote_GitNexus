@@ -133,31 +133,22 @@ export function registerGroupCommands(program: Command): void {
     .command('status <name>')
     .description('Check staleness of group and repos')
     .action(async (name: string) => {
-      const { readContractRegistry, getGroupDir, getDefaultGitnexusDir } =
-        await import('../core/group/storage.js');
       const { LocalBackend } = await import('../mcp/local/local-backend.js');
-
-      const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
 
       const backend = new LocalBackend();
       try {
         await backend.init();
         const raw = await backend.getGroupService().groupStatus({ name });
-        // Checked before the contracts file is read and the header printed
-        // from it: for a name no group is configured under, the header would
-        // say "never synced", or give the date of a contracts file left behind.
+        // Checked before the header is printed: for a name no group is configured under,
+        // the header would say "never synced".
         if (raw && typeof raw === 'object' && 'error' in raw) {
           logger.error(String((raw as { error: string }).error));
           process.exitCode = 1;
           return;
         }
 
-        const registry = await readContractRegistry(groupDir);
-        console.log(
-          `Group: ${name}${registry ? ` (last sync: ${registry.generatedAt})` : ' (never synced)'}\n`,
-        );
-
         const st = raw as {
+          lastSync?: string | null;
           repos?: Record<
             string,
             {
@@ -179,6 +170,10 @@ export function registerGroupCommands(program: Command): void {
           unreadableRepos?: string[];
           suppressedMatchStages?: string[];
         };
+
+        console.log(
+          `Group: ${name}${st.lastSync ? ` (last sync: ${st.lastSync})` : ' (never synced)'}\n`,
+        );
 
         console.log('  Repo index / contracts staleness:');
         for (const [repoPath, row] of Object.entries(st.repos || {})) {
