@@ -33,6 +33,11 @@ import {
   readBridgeMeta,
 } from './bridge-db.js';
 import { BRIDGE_SCHEMA_VERSION } from './bridge-schema.js';
+import {
+  openGroupAssociation,
+  queryAssociationNeighbors,
+  type GroupAssociationSource,
+} from './association-source.js';
 // Re-exported so the three surfaces keep one import site for the vocabulary,
 // while the fold itself stays in a leaf module no native binding reaches.
 export {
@@ -81,7 +86,7 @@ export const DEFAULT_LOCAL_IMPACT_TIMEOUT_MS = 30_000;
  */
 export const MAX_NEIGHBOR_FANOUT = 50;
 
-const CY_NEIGHBORS_UPSTREAM = `
+export const CY_NEIGHBORS_UPSTREAM = `
 MATCH (consumer:Contract)-[l:ContractLink]->(provider:Contract)
 WHERE provider.repo = $localRepo
   AND provider.symbolUid IN $uids
@@ -96,7 +101,7 @@ RETURN consumer.repo AS neighborRepo,
        l.serviceName AS serviceName
 `;
 
-const CY_NEIGHBORS_DOWNSTREAM = `
+export const CY_NEIGHBORS_DOWNSTREAM = `
 MATCH (consumer:Contract)-[l:ContractLink]->(provider:Contract)
 WHERE consumer.repo = $localRepo
   AND consumer.symbolUid IN $uids
@@ -580,16 +585,7 @@ function rowToNeighbor(r: Record<string, unknown>): BridgeNeighborRow | null {
  *
  * Returns `[]` for an empty `uids` set without touching the DB.
  */
-export async function resolveBridgeNeighbors(
-  handle: BridgeHandle,
-  opts: { localRepo: string; uids: string[]; direction: 'upstream' | 'downstream' },
-): Promise<BridgeNeighborRow[]> {
-  if (opts.uids.length === 0) return [];
-  const cypher = opts.direction === 'upstream' ? CY_NEIGHBORS_UPSTREAM : CY_NEIGHBORS_DOWNSTREAM;
-  const rows = await queryBridge<Record<string, unknown>>(handle, cypher, {
-    localRepo: opts.localRepo,
-    uids: opts.uids,
-  });
+function normalizeNeighborRows(rows: Array<Record<string, unknown>>): BridgeNeighborRow[] {
   const neighbors: BridgeNeighborRow[] = [];
   for (const raw of rows) {
     const n = rowToNeighbor(raw);
@@ -608,6 +604,29 @@ export async function resolveBridgeNeighbors(
       compareCodeUnits(a.contractId, b.contractId),
   );
   return neighbors;
+}
+
+/** 按组关联来源解析邻居行：空 UID 集合直接返回，不触碰存储。 */
+async function resolveSourceNeighbors(
+  source: GroupAssociationSource,
+  opts: { localRepo: string; uids: string[]; direction: 'upstream' | 'downstream' },
+): Promise<BridgeNeighborRow[]> {
+  if (opts.uids.length === 0) return [];
+  const rows = await queryAssociationNeighbors(source, opts);
+  return normalizeNeighborRows(rows as unknown as Array<Record<string, unknown>>);
+}
+
+export async function resolveBridgeNeighbors(
+  handle: BridgeHandle,
+  opts: { localRepo: string; uids: string[]; direction: 'upstream' | 'downstream' },
+): Promise<BridgeNeighborRow[]> {
+  if (opts.uids.length === 0) return [];
+  const cypher = opts.direction === 'upstream' ? CY_NEIGHBORS_UPSTREAM : CY_NEIGHBORS_DOWNSTREAM;
+  const rows = await queryBridge<Record<string, unknown>>(handle, cypher, {
+    localRepo: opts.localRepo,
+    uids: opts.uids,
+  });
+  return normalizeNeighborRows(rows);
 }
 
 export async function runGroupImpact(
@@ -755,10 +774,9 @@ export async function runGroupImpact(
     };
   }
 
-  const bridgePrep = await ensureBridgeReady(groupDir);
-  if ('error' in bridgePrep) return { error: bridgePrep.error };
+  const source = await openGroupAssociation(name, groupDir);
+  if ('error' in source) return { error: source.error };
 
-  const handle = bridgePrep.handle;
   // Repos the sync that built this bridge could not account for. Their
   // contracts — and every cross-link touching them — are simply absent from
   // bridge.lbug, and nothing else in this walk can notice that: the only
@@ -787,7 +805,7 @@ export async function runGroupImpact(
   let fanoutTimedOut = false;
 
   try {
-    provenanceUnknown = bridgeProvenanceUnknown(bridgePrep.meta);
+    provenanceUnknown = bridgeProvenanceUnknown(source.meta);
 
     const seen = new Set<string>();
     /** 当前层的扩展起点（仓库路径 + 需要查询桥的符号 UID 集合）。 */
@@ -795,14 +813,14 @@ export async function runGroupImpact(
 
     for (let depth = 1; depth <= crossDepth && sources.length > 0; depth += 1) {
       const layerRows: Array<{ sourceRepo: string; neighbor: BridgeNeighborRow }> = [];
-      for (const source of sources) {
-        const layerNeighbors = await resolveBridgeNeighbors(handle, {
-          localRepo: source.repoPath,
-          uids: source.uids,
+      for (const src of sources) {
+        const layerNeighbors = await resolveSourceNeighbors(source, {
+          localRepo: src.repoPath,
+          uids: src.uids,
           direction,
         });
         for (const neighbor of layerNeighbors) {
-          layerRows.push({ sourceRepo: source.repoPath, neighbor });
+          layerRows.push({ sourceRepo: src.repoPath, neighbor });
         }
       }
       // 合并多个来源仓库的邻居后重新按完整链路身份排序，保证跨层顺序确定。
@@ -954,7 +972,7 @@ export async function runGroupImpact(
       if (depth === crossDepth) {
         // 已到允许的最大深度：若下一层仍存在未遍历的有效跨仓边，结果只是下界。
         for (const [nextRepo, nextUidSet] of nextByRepo) {
-          const deeperNeighbors = await resolveBridgeNeighbors(handle, {
+          const deeperNeighbors = await resolveSourceNeighbors(source, {
             localRepo: nextRepo,
             uids: [...nextUidSet],
             direction,
@@ -982,8 +1000,13 @@ export async function runGroupImpact(
         uids: [...nextUidSet],
       }));
     }
+  } catch (err) {
+    if (source.kind === 'neo4j') {
+      return { error: err instanceof Error ? err.message : String(err) };
+    }
+    throw err;
   } finally {
-    await closeBridgeDb(handle);
+    if (source.kind === 'local') await closeBridgeDb(source.handle);
   }
 
   const localSum = (local as { summary?: Record<string, number> })?.summary || {};
@@ -1013,9 +1036,9 @@ export async function runGroupImpact(
   // 单跳（crossDepth=1）时声明范围是 subgroup 加自身仓库；深度 >1 时一个
   // scope 外仓库可以位于两个 scope 内仓库之间，因此按全部仓库评估完整性。
   const bridge = crossRepoCompleteness({
-    unreadableRepos: bridgePrep.meta.unreadableRepos,
-    missingRepos: bridgePrep.meta.missingRepos,
-    suppressedMatchStages: bridgePrep.meta.suppressedMatchStages,
+    unreadableRepos: source.meta.unreadableRepos,
+    missingRepos: source.meta.missingRepos,
+    suppressedMatchStages: source.meta.suppressedMatchStages,
     provenanceUnknown,
     inScope:
       crossDepth > 1
