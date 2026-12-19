@@ -17,7 +17,8 @@ import type {
   OutOfScopeLink,
 } from './types.js';
 import type { GroupRepoHandle, GroupToolPort } from './service.js';
-import { GroupNotFoundError, loadGroupConfig } from './config-parser.js';
+import { resolveGroupConfig } from './auto-group.js';
+import { GroupNotFoundError } from './config-parser.js';
 import {
   fileMatchesServicePrefix,
   normalizeServicePrefix,
@@ -630,7 +631,7 @@ export async function runGroupImpact(
   const groupDir = getGroupDir(deps.gitnexusDir, name);
   let config: GroupConfig;
   try {
-    config = await loadGroupConfig(groupDir);
+    config = await resolveGroupConfig(name, deps.gitnexusDir);
   } catch (e) {
     if (e instanceof GroupNotFoundError)
       return { error: `Group "${name}" not found. Run group_list to see configured groups.` };

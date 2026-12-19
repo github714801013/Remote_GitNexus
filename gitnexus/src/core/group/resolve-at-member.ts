@@ -2,8 +2,8 @@
  * Map MCP/CLI `@groupName` or `@groupName/memberPath` to a concrete member path in group.yaml.
  */
 
-import { loadGroupConfig } from './config-parser.js';
-import { getDefaultGitnexusDir, getGroupDir } from './storage.js';
+import { resolveGroupConfig } from './auto-group.js';
+import { getDefaultGitnexusDir } from './storage.js';
 
 export async function resolveAtGroupMemberRepoPath(
   groupName: string,
@@ -12,8 +12,7 @@ export async function resolveAtGroupMemberRepoPath(
   const trimmed = groupName.trim();
   if (!trimmed) return { ok: false, error: 'Group name is empty.' };
   try {
-    const groupDir = getGroupDir(getDefaultGitnexusDir(), trimmed);
-    const config = await loadGroupConfig(groupDir);
+    const config = await resolveGroupConfig(trimmed, getDefaultGitnexusDir());
     const keys = Object.keys(config.repos).sort((a, b) => a.localeCompare(b));
     if (keys.length === 0) {
       return { ok: false, error: `Group "${trimmed}" has no repos in group.yaml.` };

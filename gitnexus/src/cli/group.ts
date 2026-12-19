@@ -55,13 +55,15 @@ export function registerGroupCommands(program: Command): void {
     )
     .action(async (groupName: string, groupPath: string, registryName: string) => {
       const { getGroupDir, getDefaultGitnexusDir } = await import('../core/group/storage.js');
-      const { loadGroupConfig } = await import('../core/group/config-parser.js');
+      const { resolveGroupConfig } = await import('../core/group/auto-group.js');
       const path = await import('node:path');
       const fs = await import('node:fs/promises');
-      const groupDir = getGroupDir(getDefaultGitnexusDir(), groupName);
-      const config = await loadGroupConfig(groupDir);
+      const gitnexusDir = getDefaultGitnexusDir();
+      const groupDir = getGroupDir(gitnexusDir, groupName);
+      const config = await resolveGroupConfig(groupName, gitnexusDir);
       config.repos[groupPath] = registryName;
 
+      await fs.mkdir(groupDir, { recursive: true });
       await fs.writeFile(path.join(groupDir, 'group.yaml'), yaml.dump(config), 'utf-8');
       console.log(`Added ${registryName} as "${groupPath}" to group "${groupName}"`);
       console.log(`Run: gitnexus group sync ${groupName}`);
@@ -72,17 +74,19 @@ export function registerGroupCommands(program: Command): void {
     .description('Remove a repo from a group')
     .action(async (groupName: string, repoPath: string) => {
       const { getGroupDir, getDefaultGitnexusDir } = await import('../core/group/storage.js');
-      const { loadGroupConfig } = await import('../core/group/config-parser.js');
+      const { resolveGroupConfig } = await import('../core/group/auto-group.js');
       const path = await import('node:path');
       const fs = await import('node:fs/promises');
-      const groupDir = getGroupDir(getDefaultGitnexusDir(), groupName);
-      const config = await loadGroupConfig(groupDir);
+      const gitnexusDir = getDefaultGitnexusDir();
+      const groupDir = getGroupDir(gitnexusDir, groupName);
+      const config = await resolveGroupConfig(groupName, gitnexusDir);
       if (!(repoPath in config.repos)) {
         logger.error(`Repo path "${repoPath}" not found in group "${groupName}"`);
         process.exitCode = 1;
         return;
       }
       delete config.repos[repoPath];
+      await fs.mkdir(groupDir, { recursive: true });
       await fs.writeFile(path.join(groupDir, 'group.yaml'), yaml.dump(config), 'utf-8');
       console.log(`Removed "${repoPath}" from group "${groupName}"`);
     });
@@ -91,22 +95,27 @@ export function registerGroupCommands(program: Command): void {
     .command('list [name]')
     .description('List all groups or details of one')
     .action(async (name?: string) => {
-      const { listGroups, getDefaultGitnexusDir, getGroupDir } =
-        await import('../core/group/storage.js');
+      const { listGroups, getDefaultGitnexusDir } = await import('../core/group/storage.js');
+      const { AUTO_GLOBAL_GROUP_NAME, isAutoGlobalGroup, resolveGroupConfig } =
+        await import('../core/group/auto-group.js');
+      const gitnexusDir = getDefaultGitnexusDir();
       if (!name) {
         const groups = await listGroups();
-        if (groups.length === 0) {
+        const auto = isAutoGlobalGroup(AUTO_GLOBAL_GROUP_NAME, gitnexusDir);
+        if (groups.length === 0 && !auto) {
           console.log('No groups configured. Create one with: gitnexus group create <name>');
           return;
         }
         console.log('Groups:');
         groups.forEach((g) => console.log(`  ${g}`));
+        if (auto && !groups.includes(AUTO_GLOBAL_GROUP_NAME)) {
+          console.log(`  ${AUTO_GLOBAL_GROUP_NAME} (auto)`);
+        }
         return;
       }
-      const { loadGroupConfig } = await import('../core/group/config-parser.js');
-      const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
-      const config = await loadGroupConfig(groupDir);
-      console.log(`Group: ${config.name}`);
+      const config = await resolveGroupConfig(name, gitnexusDir);
+      const auto = isAutoGlobalGroup(name, gitnexusDir);
+      console.log(`Group: ${config.name}${auto ? ' (auto)' : ''}`);
       if (config.description) console.log(`Description: ${config.description}`);
       console.log(`\nRepos (${Object.keys(config.repos).length}):`);
       for (const [p, id] of Object.entries(config.repos)) {
@@ -249,13 +258,14 @@ export function registerGroupCommands(program: Command): void {
     .option('--json', 'JSON output')
     .action(async (name: string, opts: Record<string, boolean | undefined>) => {
       const { getGroupDir, getDefaultGitnexusDir } = await import('../core/group/storage.js');
-      const { loadGroupConfig } = await import('../core/group/config-parser.js');
+      const { resolveGroupConfig } = await import('../core/group/auto-group.js');
       const { syncGroup, formatGroupSyncAmbiguousError } = await import('../core/group/sync.js');
       const { GroupSyncLockError } = await import('../core/group/group-lock.js');
       const { RegistryAmbiguousTargetError } = await import('../storage/repo-manager.js');
 
-      const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
-      const config = await loadGroupConfig(groupDir);
+      const gitnexusDir = getDefaultGitnexusDir();
+      const groupDir = getGroupDir(gitnexusDir, name);
+      const config = await resolveGroupConfig(name, gitnexusDir);
 
       console.log(`Syncing group "${name}" (${Object.keys(config.repos).length} repos)...\n`);
 
