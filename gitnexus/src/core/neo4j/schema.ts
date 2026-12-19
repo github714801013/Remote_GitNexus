@@ -1,6 +1,10 @@
 import { EMBEDDING_TABLE_NAME, NODE_TABLES } from 'gitnexus-shared';
 import { loadNeo4jConfig } from './config.js';
 import { FTS_INDEXES, type FTSIndexDefinition } from '../search/fts-schema.js';
+import {
+  GROUP_ASSOCIATION_CONSTRAINTS,
+  GROUP_ASSOCIATION_INDEXES,
+} from './group-association-store.js';
 
 export interface Neo4jSchemaOptions {
   embeddingDims?: number;
@@ -46,11 +50,13 @@ export const getNeo4jSchemaStatements = (
     constraintForLabel(CODE_NODE_LABEL),
     ...NODE_TABLES.map(constraintForLabel),
     constraintForLabel(EMBEDDING_TABLE_NAME),
+    ...GROUP_ASSOCIATION_CONSTRAINTS,
   ];
   const indexes = [
     'CREATE INDEX gitnexus_File_repo_filePath IF NOT EXISTS FOR (n:`File`) ON (n.repoId, n.filePath)',
     ...FTS_INDEXES.map(fulltextIndexFor),
     ...SYMBOL_NAME_INDEX_LABELS.map(indexForLabelName),
+    ...GROUP_ASSOCIATION_INDEXES,
   ];
   const vectorIndexes = [
     `CREATE VECTOR INDEX code_embedding_idx IF NOT EXISTS FOR (n:\`${EMBEDDING_TABLE_NAME}\`) ON (n.embedding) OPTIONS { indexConfig: { \`vector.dimensions\`: ${embeddingDims}, \`vector.similarity_function\`: 'cosine' } }`,
