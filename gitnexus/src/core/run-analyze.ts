@@ -4058,6 +4058,17 @@ async function runFullAnalysisInner(
       }
     }
 
+    if (neo4jBackendEnabled && (!process.send || process.env.GITNEXUS_ANALYSIS_SUPERVISED === '1')) {
+      try {
+        const { runCrossRepoAssociationNow } = await import('./neo4j/cross-repo-coordinator.js');
+        await runCrossRepoAssociationNow({ repoId: projectName, repoPath });
+      } catch (err) {
+        log(
+          `Warning: cross-repo association failed (${(err as Error).message}); index remains usable and cross-repo association will be rebuilt on the next publish.`,
+        );
+      }
+    }
+
     progress('done', 100, 'Done');
     return {
       repoName: projectName,

@@ -376,11 +376,7 @@ describe('group impact over a bridge built from an incomplete sync', () => {
       // the query asks only about `svc/orders`, and `svc/users` is not in it.
       await writeMeta({ missingRepos: [], unreadableRepos: [UNREADABLE_REPO] });
 
-      // crossDepth:1 保留单跳的声明范围语义；深度 >1 时中间仓库可能落在 scope 外。
-      const result = await run(makeGroupToolPort(home), {
-        subgroup: 'svc/orders',
-        crossDepth: 1,
-      });
+      const result = await run(makeGroupToolPort(home), { subgroup: 'svc/orders' });
 
       expect(result).toMatchObject({ truncated: false, truncatedRepos: [] });
       expect(result).not.toHaveProperty('truncationReason');
@@ -427,10 +423,7 @@ describe('group impact over a bridge built from an incomplete sync', () => {
       // wrong answer in the same way marking the result incomplete is.
       await writeMeta({ missingRepos: [MISSING_REPO], unreadableRepos: [UNREADABLE_REPO] });
 
-      const result = await run(makeGroupToolPort(home), {
-        subgroup: UNREADABLE_REPO,
-        crossDepth: 1,
-      });
+      const result = await run(makeGroupToolPort(home), { subgroup: UNREADABLE_REPO });
 
       expect(result).toMatchObject({ truncated: true, truncationReason: 'incomplete-sync' });
       expect(sortedRepos(result)).toEqual([UNREADABLE_REPO]);

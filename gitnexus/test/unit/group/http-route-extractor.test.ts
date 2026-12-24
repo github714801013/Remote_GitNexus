@@ -98,8 +98,9 @@ describe('HttpRouteExtractor', () => {
       expect(consumer).toMatchObject({
         symbolUid: 'fn-fetchUsers',
         symbolName: 'fetchUsers',
-        meta: { extractionStrategy: 'source_scan_resolved' },
+        meta: { extractionStrategy: 'source_scan_resolved', rawPath: '/api/users' },
       });
+      expect(typeof consumer?.meta.line).toBe('number');
     });
 
     it('does NOT resolve an anonymous express handler to a sibling fn named "handler"', async () => {
@@ -1782,6 +1783,8 @@ router.get('/api/health', healthB);
       expect(providers).toHaveLength(1);
       expect(providers[0].role).toBe('provider');
       expect(providers[0].meta.extractionStrategy).toBe('source_scan');
+      expect(providers[0].meta.rawPath).toBe('/api/health');
+      expect(typeof providers[0].meta.line).toBe('number');
     });
 
     it('extracts Go Gin and Echo route registrations', async () => {

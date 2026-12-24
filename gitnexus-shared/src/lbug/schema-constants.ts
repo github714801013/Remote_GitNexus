@@ -96,6 +96,8 @@ export const REL_TYPES = [
   // reusing the existing FROM BasicBlock TO BasicBlock pair in RELATION_SCHEMA.
   'CDG',
   'POST_DOMINATE',
+  // 跨项目 HTTP 调用边（Neo4j 全局图直接写入的 Function/Method/File → Route 关系）。
+  'CROSS_REPO_CALL',
 ] as const;
 
 export type RelType = (typeof REL_TYPES)[number];

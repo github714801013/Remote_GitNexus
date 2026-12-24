@@ -1120,6 +1120,7 @@ export class HttpRouteExtractor implements ContractExtractor {
       let symbolUid = '';
       let symbolName = path.basename(filePath) || 'handler';
       let symPath = filePath;
+      let symbolLine: number | undefined;
       if (handlerSymbolId) {
         // Fast path (Part 2, #2138): the handler symbol was resolved during
         // ingestion and persisted on the Route node, so the uid is authoritative
@@ -1133,6 +1134,8 @@ export class HttpRouteExtractor implements ContractExtractor {
           if (hit) {
             symbolName = String(hit.name ?? hit[1]) || symbolName;
             symPath = String(hit.filePath ?? hit[2]) || filePath;
+            const startLine = Number(hit.startLine ?? hit[3]);
+            if (Number.isFinite(startLine) && startLine > 0) symbolLine = startLine;
           }
         }
       } else {
@@ -1174,6 +1177,7 @@ export class HttpRouteExtractor implements ContractExtractor {
 
       const pathNorm = pathNormEarly;
       const cid = contractIdFor(method, pathNorm);
+      const routeId = String(row.routeId ?? '').trim();
 
       out.push({
         contractId: cid,
@@ -1186,9 +1190,12 @@ export class HttpRouteExtractor implements ContractExtractor {
         meta: {
           method,
           path: pathNorm,
+          rawPath: routePath,
           pathSegments: pathNorm.split('/').filter(Boolean),
           extractionStrategy: 'graph_assisted',
           routeSource,
+          ...(routeId ? { routeId } : {}),
+          ...(symbolLine !== undefined ? { line: symbolLine } : {}),
         },
       });
     }
@@ -1275,9 +1282,11 @@ export class HttpRouteExtractor implements ContractExtractor {
         meta: {
           method: d.method,
           path: pathNorm,
+          rawPath: d.path,
           pathSegments: pathNorm.split('/').filter(Boolean),
           extractionStrategy: resolved ? 'source_scan_resolved' : 'source_scan',
           framework: d.framework,
+          ...(typeof d.line === 'number' ? { line: d.line } : {}),
         },
       });
     }
@@ -1319,6 +1328,8 @@ export class HttpRouteExtractor implements ContractExtractor {
         const resolved = await resolveFetchOwner(request, filePath, fileSymbols, resolveSymbol);
         const symbolName = resolved?.name ?? 'fetch';
         const serviceName = normalizeServiceName(request.detection?.serviceName);
+        const rawPath = request.detection?.path ?? routePath;
+        const line = request.detection?.line;
         out.push({
           contractId: contractIdFor(method, pathNorm),
           type: 'http',
@@ -1330,8 +1341,10 @@ export class HttpRouteExtractor implements ContractExtractor {
           meta: {
             method,
             path: pathNorm,
+            rawPath,
             extractionStrategy: 'graph_assisted',
             fetchReason: reason,
+            ...(typeof line === 'number' ? { line } : {}),
             ...(serviceName ? { serviceName, serviceNameSource: 'feign' } : {}),
           },
         });
@@ -1376,8 +1389,10 @@ export class HttpRouteExtractor implements ContractExtractor {
           meta: {
             method: d.method,
             path: pathNorm,
+            rawPath: d.path,
             extractionStrategy: resolved ? 'source_scan_resolved' : 'source_scan',
             framework: d.framework,
+            ...(typeof d.line === 'number' ? { line: d.line } : {}),
             ...(serviceName ? { serviceName, serviceNameSource: 'feign' } : {}),
           },
         });

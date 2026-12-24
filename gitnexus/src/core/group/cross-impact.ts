@@ -17,8 +17,7 @@ import type {
   OutOfScopeLink,
 } from './types.js';
 import type { GroupRepoHandle, GroupToolPort } from './service.js';
-import { resolveGroupConfig } from './auto-group.js';
-import { GroupNotFoundError } from './config-parser.js';
+import { GroupNotFoundError, loadGroupConfig } from './config-parser.js';
 import {
   fileMatchesServicePrefix,
   normalizeServicePrefix,
@@ -27,17 +26,12 @@ import {
 import { getGroupDir } from './storage.js';
 import {
   bridgeMetaMatchesFile,
+  closeBridgeDb,
   getCachedBridgeReadOnly,
   queryBridge,
   readBridgeMeta,
 } from './bridge-db.js';
 import { BRIDGE_SCHEMA_VERSION } from './bridge-schema.js';
-import {
-  closeGroupAssociation,
-  openGroupAssociation,
-  queryAssociationNeighbors,
-  type GroupAssociationSource,
-} from './association-source.js';
 // Re-exported so the three surfaces keep one import site for the vocabulary,
 // while the fold itself stays in a leaf module no native binding reaches.
 export {
@@ -54,14 +48,8 @@ import { compareCodeUnits } from '../../lib/utils.js';
 // sees (nearly) all symbols. Bypasses the MCP-facing default of 100.
 const GROUP_LOCAL_PHASE_LIMIT = 10000;
 
-/** 省略 crossDepth 时的默认最大跨仓边界数。 */
-export const DEFAULT_CROSS_DEPTH = 3;
-
-/** 支持的最大跨仓边界数，超过时钳制并返回 crossDepthWarning。 */
-export const MAX_CROSS_DEPTH = 10;
-
-/** 兼容旧导入名；语义等同 MAX_CROSS_DEPTH。 */
-export const MAX_SUPPORTED_CROSS_DEPTH = MAX_CROSS_DEPTH;
+/** Cross-boundary hops beyond this value are clamped (multi-hop reserved for future work). */
+export const MAX_SUPPORTED_CROSS_DEPTH = 1;
 
 /** Default wall-clock budget for the Phase 1 `impact` leg when callers omit `timeoutMs`. */
 export const DEFAULT_LOCAL_IMPACT_TIMEOUT_MS = 30_000;
@@ -79,15 +67,14 @@ export const DEFAULT_LOCAL_IMPACT_TIMEOUT_MS = 30_000;
  * prefix.
  *
  * 50 is borrowed from `MAX_CROSSINGS_TO_TRY` (cross-trace.ts) on cost, not on
- * scope — that one caps ContractLinks per outgoing repo inside a trace, this one
+ * scope — that one caps ContractLinks per repo pair inside a trace, this one
  * caps the total across all neighbour repos in one impact call, and group impact
  * had no numeric cap at all before #2787. The wall clock stays as a hang
  * backstop below; this is the bound that normally binds.
  */
 export const MAX_NEIGHBOR_FANOUT = 50;
 
-/** 查询上游邻居（提供方在本仓、消费方在其他仓）的本地桥接 Cypher。 */
-export const CY_NEIGHBORS_UPSTREAM = `
+const CY_NEIGHBORS_UPSTREAM = `
 MATCH (consumer:Contract)-[l:ContractLink]->(provider:Contract)
 WHERE provider.repo = $localRepo
   AND provider.symbolUid IN $uids
@@ -102,8 +89,7 @@ RETURN consumer.repo AS neighborRepo,
        l.serviceName AS serviceName
 `;
 
-/** 查询下游邻居（消费方在本仓、提供方在其他仓）的本地桥接 Cypher。 */
-export const CY_NEIGHBORS_DOWNSTREAM = `
+const CY_NEIGHBORS_DOWNSTREAM = `
 MATCH (consumer:Contract)-[l:ContractLink]->(provider:Contract)
 WHERE consumer.repo = $localRepo
   AND consumer.symbolUid IN $uids
@@ -139,15 +125,13 @@ function parseDirection(raw: unknown): 'upstream' | 'downstream' | null {
   return null;
 }
 
-/** 将 crossDepth 归一为 [1, MAX_CROSS_DEPTH]；非数字使用默认值，超上限时附加告警。 */
-export function clampCrossDepth(raw: unknown): { depth: number; warning?: string } {
-  const n =
-    typeof raw === 'number' && Number.isFinite(raw) ? Math.floor(raw) : DEFAULT_CROSS_DEPTH;
+function clampCrossDepth(raw: unknown): { depth: number; warning?: string } {
+  const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.floor(raw) : 1;
   const d = n < 1 ? 1 : n;
-  if (d > MAX_CROSS_DEPTH) {
+  if (d > MAX_SUPPORTED_CROSS_DEPTH) {
     return {
-      depth: MAX_CROSS_DEPTH,
-      warning: `crossDepth was ${d}; maximum supported crossDepth is ${MAX_CROSS_DEPTH}. Using crossDepth ${MAX_CROSS_DEPTH}.`,
+      depth: MAX_SUPPORTED_CROSS_DEPTH,
+      warning: `crossDepth was ${d}; multi-hop cross-boundary traversal beyond ${MAX_SUPPORTED_CROSS_DEPTH} is not implemented yet. Using crossDepth ${MAX_SUPPORTED_CROSS_DEPTH}.`,
     };
   }
   return { depth: d };
@@ -587,7 +571,16 @@ function rowToNeighbor(r: Record<string, unknown>): BridgeNeighborRow | null {
  *
  * Returns `[]` for an empty `uids` set without touching the DB.
  */
-function normalizeNeighborRows(rows: Array<Record<string, unknown>>): BridgeNeighborRow[] {
+export async function resolveBridgeNeighbors(
+  handle: BridgeHandle,
+  opts: { localRepo: string; uids: string[]; direction: 'upstream' | 'downstream' },
+): Promise<BridgeNeighborRow[]> {
+  if (opts.uids.length === 0) return [];
+  const cypher = opts.direction === 'upstream' ? CY_NEIGHBORS_UPSTREAM : CY_NEIGHBORS_DOWNSTREAM;
+  const rows = await queryBridge<Record<string, unknown>>(handle, cypher, {
+    localRepo: opts.localRepo,
+    uids: opts.uids,
+  });
   const neighbors: BridgeNeighborRow[] = [];
   for (const raw of rows) {
     const n = rowToNeighbor(raw);
@@ -608,29 +601,6 @@ function normalizeNeighborRows(rows: Array<Record<string, unknown>>): BridgeNeig
   return neighbors;
 }
 
-/** 按组关联来源解析邻居行：空 UID 集合直接返回，不触碰存储。 */
-async function resolveSourceNeighbors(
-  source: GroupAssociationSource,
-  opts: { localRepo: string; uids: string[]; direction: 'upstream' | 'downstream' },
-): Promise<BridgeNeighborRow[]> {
-  if (opts.uids.length === 0) return [];
-  const rows = await queryAssociationNeighbors(source, opts);
-  return normalizeNeighborRows(rows as unknown as Array<Record<string, unknown>>);
-}
-
-export async function resolveBridgeNeighbors(
-  handle: BridgeHandle,
-  opts: { localRepo: string; uids: string[]; direction: 'upstream' | 'downstream' },
-): Promise<BridgeNeighborRow[]> {
-  if (opts.uids.length === 0) return [];
-  const cypher = opts.direction === 'upstream' ? CY_NEIGHBORS_UPSTREAM : CY_NEIGHBORS_DOWNSTREAM;
-  const rows = await queryBridge<Record<string, unknown>>(handle, cypher, {
-    localRepo: opts.localRepo,
-    uids: opts.uids,
-  });
-  return normalizeNeighborRows(rows);
-}
-
 export async function runGroupImpact(
   deps: RunGroupImpactDeps,
   params: Record<string, unknown>,
@@ -647,7 +617,7 @@ export async function runGroupImpact(
     kind,
     direction,
     maxDepth,
-    crossDepth,
+    crossDepth: _crossDepth,
     crossDepthWarning,
     relationTypes,
     includeTests,
@@ -660,7 +630,7 @@ export async function runGroupImpact(
   const groupDir = getGroupDir(deps.gitnexusDir, name);
   let config: GroupConfig;
   try {
-    config = await resolveGroupConfig(name, deps.gitnexusDir);
+    config = await loadGroupConfig(groupDir);
   } catch (e) {
     if (e instanceof GroupNotFoundError)
       return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
@@ -776,9 +746,10 @@ export async function runGroupImpact(
     };
   }
 
-  const source = await openGroupAssociation(name, groupDir);
-  if ('error' in source) return { error: source.error };
+  const bridgePrep = await ensureBridgeReady(groupDir);
+  if ('error' in bridgePrep) return { error: bridgePrep.error };
 
+  const handle = bridgePrep.handle;
   // Repos the sync that built this bridge could not account for. Their
   // contracts — and every cross-link touching them — are simply absent from
   // bridge.lbug, and nothing else in this walk can notice that: the only
@@ -807,208 +778,137 @@ export async function runGroupImpact(
   let fanoutTimedOut = false;
 
   try {
-    provenanceUnknown = bridgeProvenanceUnknown(source.meta);
+    provenanceUnknown = bridgeProvenanceUnknown(bridgePrep.meta);
+
+    const neighbors = await resolveBridgeNeighbors(handle, {
+      localRepo: repoPath,
+      uids,
+      direction,
+    });
 
     const seen = new Set<string>();
-    /** 当前层的扩展起点（仓库路径 + 需要查询桥的符号 UID 集合）。 */
-    let sources: Array<{ repoPath: string; uids: string[] }> = [{ repoPath, uids }];
 
-    for (let depth = 1; depth <= crossDepth && sources.length > 0; depth += 1) {
-      const layerRows: Array<{ sourceRepo: string; neighbor: BridgeNeighborRow }> = [];
-      for (const src of sources) {
-        const layerNeighbors = await resolveSourceNeighbors(source, {
-          localRepo: src.repoPath,
-          uids: src.uids,
-          direction,
-        });
-        for (const neighbor of layerNeighbors) {
-          layerRows.push({ sourceRepo: src.repoPath, neighbor });
-        }
+    for (const n of neighbors) {
+      const manifestOnly = n.neighborUid.startsWith('manifest::');
+      if (
+        servicePrefix &&
+        !manifestOnly &&
+        !fileMatchesServicePrefix(n.neighborFilePath, servicePrefix)
+      ) {
+        continue;
       }
-      // 合并多个来源仓库的邻居后重新按完整链路身份排序，保证跨层顺序确定。
-      layerRows.sort(
-        (a, b) =>
-          b.neighbor.confidence - a.neighbor.confidence ||
-          compareCodeUnits(a.neighbor.neighborRepo, b.neighbor.neighborRepo) ||
-          compareCodeUnits(a.neighbor.neighborUid, b.neighbor.neighborUid) ||
-          compareCodeUnits(a.neighbor.contractId, b.neighbor.contractId),
-      );
+      if (!repoInSubgroup(n.neighborRepo, subgroup)) {
+        outOfScope.push({
+          from: direction === 'upstream' ? n.neighborRepo : repoPath,
+          to: direction === 'upstream' ? repoPath : n.neighborRepo,
+          contractId: n.contractId,
+          confidence: n.confidence,
+        });
+        continue;
+      }
 
-      const nextByRepo = new Map<string, Set<string>>();
+      const key = `${n.neighborRepo}\0${n.neighborUid}\0${n.contractId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
 
-      for (const { sourceRepo, neighbor: n } of layerRows) {
-        const manifestOnly = n.neighborUid.startsWith('manifest::');
-        if (
-          servicePrefix &&
-          !manifestOnly &&
-          !fileMatchesServicePrefix(n.neighborFilePath, servicePrefix)
-        ) {
-          continue;
-        }
-        if (!repoInSubgroup(n.neighborRepo, subgroup)) {
-          outOfScope.push({
-            from: direction === 'upstream' ? n.neighborRepo : sourceRepo,
-            to: direction === 'upstream' ? sourceRepo : n.neighborRepo,
-            contractId: n.contractId,
-            confidence: n.confidence,
-          });
-          continue;
-        }
+      // Deterministic bound first: the count decides the cutoff on every host.
+      // Manifest-only crossings are exempt because they cost no `impactByUid`
+      // and dropping them regresses #2784.
+      if (!manifestOnly && attemptedFanouts >= MAX_NEIGHBOR_FANOUT) {
+        truncatedRepos.push(n.neighborRepo);
+        continue;
+      }
+      // Wall clock second, as a hang backstop only. It is load-dependent by
+      // construction, so when it is what fired the response must say `timeout`,
+      // not the generic `partial` it used to report.
+      // A fired budget timer is final even if Date.now() has not caught up
+      // (timer rounding or a wall-clock adjustment must not restart fan-out).
+      if (!manifestOnly && (fanoutTimedOut || deadline - Date.now() <= 0)) {
+        fanoutTimedOut = true;
+        truncatedRepos.push(n.neighborRepo);
+        continue;
+      }
 
-        const key = `${n.neighborRepo}\0${n.neighborUid}\0${n.contractId}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
+      const regName = config.repos[n.neighborRepo];
+      if (!regName) continue;
 
-        // Deterministic bound first: the count decides the cutoff on every host.
-        // Manifest-only crossings are exempt because they cost no `impactByUid`
-        // and dropping them regresses #2784.
-        if (!manifestOnly && attemptedFanouts >= MAX_NEIGHBOR_FANOUT) {
-          truncatedRepos.push(n.neighborRepo);
-          continue;
-        }
-        // Wall clock second, as a hang backstop only. It is load-dependent by
-        // construction, so when it is what fired the response must say `timeout`,
-        // not the generic `partial` it used to report.
-        // A fired budget timer is final even if Date.now() has not caught up
-        // (timer rounding or a wall-clock adjustment must not restart fan-out).
-        if (!manifestOnly && (fanoutTimedOut || deadline - Date.now() <= 0)) {
-          fanoutTimedOut = true;
-          truncatedRepos.push(n.neighborRepo);
-          continue;
-        }
+      let neighborHandle: GroupRepoHandle;
+      try {
+        neighborHandle = await deps.port.resolveRepo(regName);
+      } catch {
+        truncatedRepos.push(n.neighborRepo);
+        continue;
+      }
 
-        const regName = config.repos[n.neighborRepo];
-        if (!regName) continue;
-
-        let neighborHandle: GroupRepoHandle;
-        try {
-          neighborHandle = await deps.port.resolveRepo(regName);
-        } catch {
-          truncatedRepos.push(n.neighborRepo);
-          continue;
-        }
-
-        // A manifest link can prove the repository boundary even when its far
-        // endpoint has no graph symbol of its own (for example, a string-based
-        // RPC dispatch). Those endpoints deliberately use a deterministic
-        // `manifest::...` UID. Calling impactByUid with that synthetic value can
-        // never succeed because it is not a node in the verified neighbor
-        // repository; dropping the crossing here made `group sync` report the
-        // manifest link while `group impact` silently returned cross=0 (#2722).
-        //
-        // Preserve the proven crossing with an empty local fan-out. Real UIDs
-        // still take the normal impactByUid path below, where failures remain
-        // truncations rather than false successful traversals.
-        if (manifestOnly) {
-          addCrossImpact(cross, {
-            repo: regName,
-            repo_path: n.neighborRepo,
-            contract: {
-              id: n.contractId,
-              type: n.contractType as ContractType,
-              match_type: 'manifest',
-              confidence: n.confidence,
-              ...(n.serviceName ? { serviceName: n.serviceName } : {}),
-            },
-            by_depth: {},
-            affected_processes: [],
-            boundaryDepth: depth,
-            fanout_status: 'not_attempted',
-          });
-          continue;
-        }
-
-        const remainingMs = deadline - Date.now();
-        // Phase-2 hardening: race each impactByUid against a per-call
-        // timeout derived from the remaining budget. Without this wrap a
-        // single hung neighbor would pin the request past the clamped
-        // timeout, which Codex's adversarial review on PR #1331 flagged
-        // as the still-open half of CodeQL #184 / js/resource-exhaustion.
-        attemptedFanouts += 1;
-        const { value: fan, timedOut: neighborTimedOut } = await safeNeighborImpact(
-          deps.port,
-          neighborHandle.id,
-          n.neighborUid,
-          direction,
-          {
-            maxDepth,
-            relationTypes: relationTypes ?? [],
-            minConfidence,
-            includeTests,
-          },
-          remainingMs,
-        );
-        if (neighborTimedOut || fan == null) {
-          if (neighborTimedOut) fanoutTimedOut = true;
-          truncatedRepos.push(n.neighborRepo);
-          continue;
-        }
-
+      // A manifest link can prove the repository boundary even when its far
+      // endpoint has no graph symbol of its own (for example, a string-based
+      // RPC dispatch). Those endpoints deliberately use a deterministic
+      // `manifest::...` UID. Calling impactByUid with that synthetic value can
+      // never succeed because it is not a node in the verified neighbor
+      // repository; dropping the crossing here made `group sync` report the
+      // manifest link while `group impact` silently returned cross=0 (#2722).
+      //
+      // Preserve the proven crossing with an empty local fan-out. Real UIDs
+      // still take the normal impactByUid path below, where failures remain
+      // truncations rather than false successful traversals.
+      if (manifestOnly) {
         addCrossImpact(cross, {
           repo: regName,
           repo_path: n.neighborRepo,
           contract: {
             id: n.contractId,
             type: n.contractType as ContractType,
-            match_type: (n.matchType as MatchType) || 'exact',
+            match_type: 'manifest',
             confidence: n.confidence,
-            ...(n.serviceName ? { serviceName: n.serviceName } : {}),
           },
-          by_depth: ((fan as { byDepth?: unknown }).byDepth ?? {}) as Record<string, unknown[]>,
-          affected_processes: extractProcessNames(fan),
-          boundaryDepth: depth,
+          by_depth: {},
+          affected_processes: [],
+          fanout_status: 'not_attempted',
         });
-
-        // 下一层只在当前新到达仓库内继续扩展：复用其本地 impact 结果里的符号 UID。
-        const { uids: nextUids } = collectImpactSymbolUids(fan, servicePrefix);
-        if (nextUids.length > 0) {
-          let set = nextByRepo.get(n.neighborRepo);
-          if (!set) {
-            set = new Set<string>();
-            nextByRepo.set(n.neighborRepo, set);
-          }
-          for (const uid of nextUids) set.add(uid);
-        }
+        continue;
       }
 
-      if (depth === crossDepth) {
-        // 已到允许的最大深度：若下一层仍存在未遍历的有效跨仓边，结果只是下界。
-        for (const [nextRepo, nextUidSet] of nextByRepo) {
-          const deeperNeighbors = await resolveSourceNeighbors(source, {
-            localRepo: nextRepo,
-            uids: [...nextUidSet],
-            direction,
-          });
-          for (const n of deeperNeighbors) {
-            const manifestOnly = n.neighborUid.startsWith('manifest::');
-            if (
-              servicePrefix &&
-              !manifestOnly &&
-              !fileMatchesServicePrefix(n.neighborFilePath, servicePrefix)
-            ) {
-              continue;
-            }
-            if (!repoInSubgroup(n.neighborRepo, subgroup)) continue;
-            const key = `${n.neighborRepo}\0${n.neighborUid}\0${n.contractId}`;
-            if (seen.has(key)) continue;
-            truncatedRepos.push(n.neighborRepo);
-          }
-        }
-        break;
+      const remainingMs = deadline - Date.now();
+      // Phase-2 hardening: race each impactByUid against a per-call
+      // timeout derived from the remaining budget. Without this wrap a
+      // single hung neighbor would pin the request past the clamped
+      // timeout, which Codex's adversarial review on PR #1331 flagged
+      // as the still-open half of CodeQL #184 / js/resource-exhaustion.
+      attemptedFanouts += 1;
+      const { value: fan, timedOut: neighborTimedOut } = await safeNeighborImpact(
+        deps.port,
+        neighborHandle.id,
+        n.neighborUid,
+        direction,
+        {
+          maxDepth,
+          relationTypes: relationTypes ?? [],
+          minConfidence,
+          includeTests,
+        },
+        remainingMs,
+      );
+      if (neighborTimedOut || fan == null) {
+        if (neighborTimedOut) fanoutTimedOut = true;
+        truncatedRepos.push(n.neighborRepo);
+        continue;
       }
 
-      sources = [...nextByRepo.entries()].map(([nextRepo, nextUidSet]) => ({
-        repoPath: nextRepo,
-        uids: [...nextUidSet],
-      }));
+      addCrossImpact(cross, {
+        repo: regName,
+        repo_path: n.neighborRepo,
+        contract: {
+          id: n.contractId,
+          type: n.contractType as ContractType,
+          match_type: (n.matchType as MatchType) || 'exact',
+          confidence: n.confidence,
+        },
+        by_depth: ((fan as { byDepth?: unknown }).byDepth ?? {}) as Record<string, unknown[]>,
+        affected_processes: extractProcessNames(fan),
+      });
     }
-  } catch (err) {
-    if (source.kind === 'neo4j') {
-      return { error: err instanceof Error ? err.message : String(err) };
-    }
-    throw err;
   } finally {
-    await closeGroupAssociation(source);
+    await closeBridgeDb(handle);
   }
 
   const localSum = (local as { summary?: Record<string, number> })?.summary || {};
@@ -1035,18 +935,17 @@ export async function runGroupImpact(
   // reached — filtering on what was traversed would empty the intersection on
   // every query and silently restore the fail-open.
   //
-  // 单跳（crossDepth=1）时声明范围是 subgroup 加自身仓库；深度 >1 时一个
-  // scope 外仓库可以位于两个 scope 内仓库之间，因此按全部仓库评估完整性。
+  // Sound only while `MAX_SUPPORTED_CROSS_DEPTH` is 1. At depth 2+ an
+  // out-of-scope repo can sit BETWEEN two in-scope ones, so dropping it would
+  // convert a genuine lower bound into a confident complete answer; widen this
+  // predicate in the same change that raises the depth.
   const bridge = crossRepoCompleteness({
-    unreadableRepos: source.meta.unreadableRepos,
-    missingRepos: source.meta.missingRepos,
-    suppressedMatchStages: source.meta.suppressedMatchStages,
+    unreadableRepos: bridgePrep.meta.unreadableRepos,
+    missingRepos: bridgePrep.meta.missingRepos,
+    suppressedMatchStages: bridgePrep.meta.suppressedMatchStages,
     provenanceUnknown,
-    inScope:
-      crossDepth > 1
-        ? () => true
-        : (candidate) =>
-            repoInSubgroup(candidate, subgroup) || repoInSubgroup(candidate, repoPath, true),
+    inScope: (candidate) =>
+      repoInSubgroup(candidate, subgroup) || repoInSubgroup(candidate, repoPath, true),
   });
   // One predicate, read twice below. Written out at both sites, a third runtime
   // cause added to the flag and forgotten at the reason would label a

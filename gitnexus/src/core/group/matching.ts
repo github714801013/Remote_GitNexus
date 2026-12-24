@@ -40,15 +40,6 @@ export const DEFAULT_NOISY_HTTP_PATHS = [
   '/actuator/health',
 ] as const;
 
-/** 自动全局组默认启用的噪声过滤；显式 group.yaml 可覆盖。 */
-export const AUTO_GROUP_MATCHING_DEFAULTS: Pick<
-  MatchingConfig,
-  'exclude_links_paths' | 'exclude_links_param_only_paths'
-> = {
-  exclude_links_paths: [...DEFAULT_NOISY_HTTP_PATHS],
-  exclude_links_param_only_paths: true,
-};
-
 /** 生成契约噪声过滤器：按配置忽略健康检查路径与纯参数路径。 */
 export function buildNoisyContractFilter(
   matchingConfig?: MatchingConfig,

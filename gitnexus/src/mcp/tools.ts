@@ -674,10 +674,10 @@ ${HOT_READ_STALENESS_NOTE}`,
         crossDepth: {
           type: 'number',
           description:
-            'Cross-repository hop depth via contract bridge (default: 3; max: 10; values above the maximum are clamped and reported in crossDepthWarning). Depth 1 preserves single-hop behavior; deeper values expand multiple ContractLink boundaries layer by layer.',
-          default: 3,
+            'Cross-repository hop depth via contract bridge (default: 1; values above server maximum are clamped)',
+          default: 1,
           minimum: 1,
-          maximum: 10,
+          maximum: 32,
         },
         relationTypes: {
           type: 'array',
@@ -963,17 +963,17 @@ WHEN TO USE: Discover groups before group_sync. Optional "name" returns a single
   },
   {
     name: 'group_sync',
-    description: `Sync a group's Contract Registry: extract contracts (HTTP, gRPC, Thrift, topics, includes), apply manifest links, then cross-link by exact contract-id match followed by wildcard service match. Local mode (default) rebuilds contracts.json and bridge.lbug; with GITNEXUS_STORAGE_BACKEND=neo4j, member code graphs are read from Neo4j and the group's association is atomically replaced in Neo4j (no local contracts.json or bridge.lbug is written).
+    description: `Rebuild the Contract Registry (contracts.json) for a group: extract contracts (HTTP, gRPC, Thrift, topics, includes), apply manifest links, then cross-link by exact contract-id match followed by wildcard service match.
 
 WHEN TO USE: After changing group.yaml or re-indexing member repos.
 
-READ THE RESULT: \`storageBackend\` is 'local' or 'neo4j'. \`missingRepos\` are configured repos with no entry in the registry (index them, or drop them from group.yaml); \`unreadableRepos\` ARE registered but this sync could not extract from them — the index would not open (version skew, lock, corruption), or an extractor failed partway — so NONE of their contracts are in this sync and a following group_impact / group_contracts is a lower bound, not a verdict. \`degradedLinks\` is the count of persisted cross-links whose provider endpoint has no resolved graph symbol (\`degraded: true\`); re-analyze the provider so handlers resolve. \`failedRepos\` is \`{ repo, reason }[]\` for per-repo extraction throws — each also appears in \`unreadableRepos\`; \`repo\` is that group path (e.g. app/backend), not the registry display name. \`warnings\` are operator-facing run notes (e.g. bridge.lbug write failed after contracts.json was written, or an all-failed Neo4j sync kept the previous association); \`[]\` means none this run. \`registryOutcome\` says what happened to the persisted registry (contracts.json in local mode; the Neo4j group association in Neo4j mode), and each value a call here can return needs a different response: 'written' — this run's contracts replaced contracts.json (local) or the group's Neo4j association (atomic full replace); 'preserved' — nothing could be read, so the previous sync's contracts and cross-links were kept verbatim and only \`missingRepos\`/\`unreadableRepos\` were refreshed to describe THIS run (local mode rewrites contracts.json; Neo4j mode writes nothing and keeps the previous association, reporting it in \`warnings\`); 'superseded' — local mode only: nothing could be read, and another sync replaced contracts.json while this one waited for the group lock; that file was left untouched and this run's lists were NOT recorded, because they describe an older group state than what is on disk (so the registry is fresher than this response's diagnostics, not staler); 'no-prior-registry' — nothing could be read AND there was no previous registry (contracts.json or Neo4j association) to carry forward, so none was written and this group has no contract registry. Only 'no-prior-registry' means there is nothing to read: after it, group_contracts / group_impact have no registry at all rather than a stale one, so fix the repos above and re-run before trusting either. \`suppressedMatchStages\` names matching stages this sync was ASKED to skip, with the same three states as the repo lists: ABSENT means a registry written before the field existed, \`[]\` means this sync suppressed nothing, and a populated list means the cross-link set is a lower bound BY REQUEST — a later group_impact / group_contracts on it reports truncationReason 'suppressed-stage'.\n\nPARAMETERS ARE VALIDATED: \`exactOnly\` must be a real boolean — the string "false" is rejected, not coerced to true. The retired \`skipEmbeddings\` and \`allowStale\` parameters are refused by name; drop them from the call.`,
-    // Usually writes the registry, so conservatively non-idempotent even
-    // though output is deterministic for identical input. Local mode writes
-    // contracts.json; Neo4j mode atomically replaces the group association in
-    // Neo4j. When no configured repo could be read, the previous registry is
-    // kept (`registryOutcome: 'preserved'`), and nothing is written when there
-    // was no previous registry to carry forward (`'no-prior-registry'`).
+READ THE RESULT: \`missingRepos\` are configured repos with no entry in the registry (index them, or drop them from group.yaml); \`unreadableRepos\` ARE registered but this sync could not extract from them — the index would not open (version skew, lock, corruption), or an extractor failed partway — so NONE of their contracts are in this sync and a following group_impact / group_contracts is a lower bound, not a verdict. \`degradedLinks\` is the count of persisted cross-links whose provider endpoint has no resolved graph symbol (\`degraded: true\`); re-analyze the provider so handlers resolve. \`failedRepos\` is \`{ repo, reason }[]\` for per-repo extraction throws — each also appears in \`unreadableRepos\`; \`repo\` is that group path (e.g. app/backend), not the registry display name. \`warnings\` are operator-facing run notes (e.g. bridge.lbug write failed after contracts.json was written); \`[]\` means none this run. \`registryOutcome\` says what happened to the file, and the three values a call here can return each need a different response: 'written' — this run's contracts replaced contracts.json; 'preserved' — nothing could be read, so contracts.json was rewritten keeping the previous sync's contracts and cross-links verbatim and refreshing only \`missingRepos\`/\`unreadableRepos\` to describe THIS run (the file changed, the contracts in it did not, and they are as old as the last sync that succeeded); 'superseded' — nothing could be read, and another sync replaced contracts.json while this one waited for the group lock; that file was left untouched and this run's lists were NOT recorded, because they describe an older group state than what is on disk (so the registry is fresher than this response's diagnostics, not staler); 'no-prior-registry' — nothing could be read AND there was no previous contracts.json to carry forward, so none was written and this group has no contract registry on disk. Only 'no-prior-registry' means there is nothing to read: after it, group_contracts / group_impact have no registry at all rather than a stale one, so fix the repos above and re-run before trusting either. \`suppressedMatchStages\` names matching stages this sync was ASKED to skip, with the same three states as the repo lists: ABSENT means a registry written before the field existed, \`[]\` means this sync suppressed nothing, and a populated list means the cross-link set is a lower bound BY REQUEST — a later group_impact / group_contracts on it reports truncationReason 'suppressed-stage'.\n\nPARAMETERS ARE VALIDATED: \`exactOnly\` must be a real boolean — the string "false" is rejected, not coerced to true. The retired \`skipEmbeddings\` and \`allowStale\` parameters are refused by name; drop them from the call.`,
+    // Usually writes contracts.json, so conservatively non-idempotent even
+    // though output is deterministic for identical input. When no configured
+    // repo could be read it still rewrites the file, keeping the previous
+    // registry's contracts and refreshing only its diagnostic fields
+    // (`registryOutcome: 'preserved'`); it writes nothing when there was no
+    // previous registry to carry forward (`'no-prior-registry'`).
     annotations: DESTRUCTIVE_TOOL_ANNOTATIONS,
     inputSchema: {
       type: 'object',
@@ -1000,7 +1000,7 @@ Returns: ordered hops with file:line, and an aligned edges[] of edge type + conf
 
 Handles disambiguation: an ambiguous from/to name returns status "ambiguous" with role ("from" or "to"), ranked candidates and totalCandidates — the TRUE match count, not candidates[].length — plus candidatesTruncated:true and a "(showing M)" suffix on message when candidates[] is the shorter window. Re-call with from_uid/to_uid.
 
-CROSS-REPO (experimental): pass repo as "@groupName" to trace across repositories in a group. When from/to live in different member repos, the trace stitches the repo-local segments across ContractLink boundaries (e.g. an HTTP consumer→provider link); multi-hop trace follows directed crossings up to crossDepth boundaries (default 3, max 10). The result adds crossings[] in path order (the bridged contracts with matchType/confidence/serviceName), tags each hop with its member repo, and a notes[] channel for degraded states. Each boundary hop is reported with edge type CONTRACT_LINK. Pass pdg:true to also attach the intra-procedural data-flow (REACHING_DEF) for boundary-adjacent segments when those repos were indexed with --pdg; absent a PDG layer it degrades to call-level hops with a note.
+CROSS-REPO (experimental): pass repo as "@groupName" to trace across repositories in a group. When from/to live in different member repos, the trace stitches the two repo-local segments across a single ContractLink boundary (e.g. an HTTP consumer→provider link), clamped to one crossing. The result adds crossings[] (the bridged contract with matchType/confidence), tags each hop with its member repo, and a notes[] channel for degraded states. The boundary hop is reported with edge type CONTRACT_LINK. Pass pdg:true to also attach the intra-procedural data-flow (REACHING_DEF) for boundary-adjacent segments when those repos were indexed with --pdg; absent a PDG layer it degrades to call-level hops with a note.
 
 DESTINATION TRACE (cross-repo): for an "@groupName" trace, OMIT to/to_uid/to_file to trace 'from' to wherever its outgoing HTTP call lands. The result ends at the provider endpoint (reported by route + file even when the handler is an anonymous function with no nameable symbol). This is the way to follow a client call to a backend handler you cannot name.`,
     annotations: READ_ONLY_TOOL_ANNOTATIONS,
@@ -1049,10 +1049,10 @@ DESTINATION TRACE (cross-repo): for an "@groupName" trace, OMIT to/to_uid/to_fil
         crossDepth: {
           type: 'number',
           description:
-            'Cross-repo only: number of ContractLink boundaries to cross (default: 3; max: 10; values above the maximum are clamped with a notes[] entry). Set 1 for single-hop compatibility.',
-          default: 3,
+            'Cross-repo only: number of ContractLink boundaries to cross. Only 1 is supported today (multi-hop deferred); a direct caller that passes a higher value gets it clamped to 1 with a notes[] entry.',
+          default: 1,
           minimum: 1,
-          maximum: 10,
+          maximum: 1,
         },
         limit: {
           type: 'number',

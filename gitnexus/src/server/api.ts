@@ -210,6 +210,11 @@ export {
   type ServeUpdateController,
 } from './update-controller.js';
 import { isNeo4jBackendEnabled } from '../core/neo4j/config.js';
+import {
+  scheduleCrossRepoAssociation,
+  startCrossRepoAssociationBackfill,
+  stopCrossRepoAssociation,
+} from '../core/neo4j/cross-repo-coordinator.js';
 import { createRequire } from 'node:module';
 
 const _require = createRequire(import.meta.url);
@@ -1398,6 +1403,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
   const backend = new LocalBackend();
   await backend.init();
   const cleanupMcp = await mountMCPEndpoints(app, backend);
+  startCrossRepoAssociationBackfill();
   const jobManager = new JobManager();
   const updateController = createServeUpdateController();
   const embedJobManager = new JobManager();
@@ -1731,6 +1737,9 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           registryPathEquals(canonicalizePath(candidate.path), canonicalizePath(context.repoPath)),
         );
         if (!entry) return;
+        if (isNeo4jBackendEnabled()) {
+          scheduleCrossRepoAssociation({ repoId: entry.name, repoPath: entry.path });
+        }
         const meta = await loadMeta(entry.storagePath);
         if (meta?.lastCommit) {
           wikiQueue.enqueue(entry, meta.lastCommit).done.catch((err) => {
@@ -3752,6 +3761,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
       await Promise.allSettled(activeEmbeddingRuns);
       await jobManager.waitForChildren();
       await cleanupMcp();
+      await stopCrossRepoAssociation();
       await closeLbug();
       await backend.disconnect();
       const { flushLoggerSync } = await import('../core/logger.js');

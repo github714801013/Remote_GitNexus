@@ -1,12 +1,12 @@
 import { NODE_TABLES, REL_TYPES } from 'gitnexus-shared';
-import { executeReadCypher } from '../neo4j/read-adapter.js';
+import { executeReadCypher } from './read-adapter.js';
 import {
   sanitizeNeo4jError,
   sanitizeNeo4jErrorMessage,
-} from '../neo4j/error-sanitizer.js';
-import type { CypherExecutor } from './contract-extractor.js';
+} from './error-sanitizer.js';
+import type { CypherExecutor } from '../group/contract-extractor.js';
 
-const UNSUPPORTED_QUERY_PREFIX = '不支持的 Neo4j 组图查询';
+const UNSUPPORTED_QUERY_PREFIX = '不支持的 Neo4j 代码图查询';
 const CODE_NODE_LABEL = 'CodeNode';
 const NODE_LABELS: ReadonlySet<string> = new Set(NODE_TABLES);
 const RELATION_TYPES: ReadonlySet<string> = new Set(REL_TYPES);
@@ -381,10 +381,10 @@ const translateQuery = (query: string): string => {
 };
 
 const mapRows = (rows: unknown): Record<string, unknown>[] => {
-  if (!Array.isArray(rows)) throw new Error('Neo4j 组图查询返回了非法结果');
+  if (!Array.isArray(rows)) throw new Error('Neo4j 代码图查询返回了非法结果');
   return rows.map((record) => {
     if (!record || typeof record !== 'object') {
-      throw new Error('Neo4j 组图查询返回了非法行');
+      throw new Error('Neo4j 代码图查询返回了非法行');
     }
     const candidate = record as { keys?: unknown; get?: unknown };
     if (Array.isArray(candidate.keys) && typeof candidate.get === 'function') {
@@ -403,9 +403,9 @@ const mapRows = (rows: unknown): Record<string, unknown>[] => {
  * 创建按仓库隔离的代码图查询执行器：翻译本地 Cypher 方言、强制注入 repoId 参数，
  * 并将查询异常脱敏后抛出。
  */
-export const createNeo4jGroupExecutor = (repoId: string): CypherExecutor => {
+export const createNeo4jCodeGraphExecutor = (repoId: string): CypherExecutor => {
   if (typeof repoId !== 'string' || repoId.trim().length === 0) {
-    throw new Error('Neo4j 组图执行器需要非空的 repoId');
+    throw new Error('Neo4j 代码图执行器需要非空的 repoId');
   }
   return async (query: string, params?: Record<string, unknown>) => {
     const translated = translateQuery(query);
@@ -414,14 +414,14 @@ export const createNeo4jGroupExecutor = (repoId: string): CypherExecutor => {
       params !== null &&
       (typeof params !== 'object' || Array.isArray(params))
     ) {
-      throw new Error('Neo4j 组图执行器参数必须为对象');
+      throw new Error('Neo4j 代码图执行器参数必须为对象');
     }
     let rows: unknown;
     try {
       rows = await executeReadCypher(translated, { ...(params ?? {}), repoId });
     } catch (err) {
       throw new Error(
-        `Neo4j 组图查询失败（repo "${repoId}"）: ${sanitizeNeo4jErrorMessage(err)}`,
+        `Neo4j 代码图查询失败（repo "${repoId}"）: ${sanitizeNeo4jErrorMessage(err)}`,
         { cause: sanitizeNeo4jError(err) },
       );
     }

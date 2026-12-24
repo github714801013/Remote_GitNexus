@@ -138,6 +138,8 @@ describe('HttpRouteExtractor — Route.method from graph (Step A / #2138)', () =
     } as never);
     expect(out).toHaveLength(1);
     expect(out[0].meta.method).toBe('POST');
+    expect(out[0].meta.rawPath).toBe('/api/orders');
+    expect(out[0].meta.routeId).toBe('r1');
     expect(out[0].contractId).toBe('http::POST::/api/orders');
   });
 

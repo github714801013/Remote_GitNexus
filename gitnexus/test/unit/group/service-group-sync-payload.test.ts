@@ -88,7 +88,6 @@ const syncResult = (overrides: Partial<SyncResult> = {}): SyncResult => ({
   repoSnapshots: {},
   suppressedMatchStages: [],
   registryOutcome: 'written',
-  storageBackend: 'local',
   services: [],
   ...overrides,
 });
@@ -196,7 +195,6 @@ describe('group_sync forwards what the sync learned about the repos and the file
       unreadableRepos: ['app/backend'],
       suppressedMatchStages: [],
       registryOutcome: 'preserved',
-      storageBackend: 'local',
       ...WIRE_SYNC_QUALITY,
     });
   });
@@ -217,7 +215,6 @@ describe('group_sync forwards what the sync learned about the repos and the file
       unreadableRepos: [],
       suppressedMatchStages: [],
       registryOutcome: 'written',
-      storageBackend: 'local',
       ...WIRE_SYNC_QUALITY,
     });
   });

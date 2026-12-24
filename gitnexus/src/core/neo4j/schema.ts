@@ -1,10 +1,6 @@
 import { EMBEDDING_TABLE_NAME, NODE_TABLES } from 'gitnexus-shared';
 import { loadNeo4jConfig } from './config.js';
 import { FTS_INDEXES, type FTSIndexDefinition } from '../search/fts-schema.js';
-import {
-  GROUP_ASSOCIATION_CONSTRAINTS,
-  GROUP_ASSOCIATION_INDEXES,
-} from './group-association-schema.js';
 
 export interface Neo4jSchemaOptions {
   embeddingDims?: number;
@@ -17,7 +13,7 @@ export interface Neo4jSchemaStatements {
   all: string[];
 }
 
-const SYMBOL_NAME_INDEX_LABELS = [
+export const SYMBOL_NAME_INDEX_LABELS = [
   'Function',
   'Class',
   'Interface',
@@ -50,13 +46,14 @@ export const getNeo4jSchemaStatements = (
     constraintForLabel(CODE_NODE_LABEL),
     ...NODE_TABLES.map(constraintForLabel),
     constraintForLabel(EMBEDDING_TABLE_NAME),
-    ...GROUP_ASSOCIATION_CONSTRAINTS,
   ];
   const indexes = [
     'CREATE INDEX gitnexus_File_repo_filePath IF NOT EXISTS FOR (n:`File`) ON (n.repoId, n.filePath)',
+    'CREATE INDEX gitnexus_Route_normalized_path IF NOT EXISTS FOR (n:`Route`) ON (n.normalizedPath)',
+    'CREATE INDEX gitnexus_Route_service_normalized_path IF NOT EXISTS FOR (n:`Route`) ON (n.serviceName, n.normalizedPath)',
+    'CREATE FULLTEXT INDEX cross_repo_http_calls_fts IF NOT EXISTS FOR (n:`CodeNode`) ON EACH [n.crossRepoHttpCallKeys]',
     ...FTS_INDEXES.map(fulltextIndexFor),
     ...SYMBOL_NAME_INDEX_LABELS.map(indexForLabelName),
-    ...GROUP_ASSOCIATION_INDEXES,
   ];
   const vectorIndexes = [
     `CREATE VECTOR INDEX code_embedding_idx IF NOT EXISTS FOR (n:\`${EMBEDDING_TABLE_NAME}\`) ON (n.embedding) OPTIONS { indexConfig: { \`vector.dimensions\`: ${embeddingDims}, \`vector.similarity_function\`: 'cosine' } }`,

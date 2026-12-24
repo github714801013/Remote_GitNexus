@@ -282,7 +282,12 @@ export type RelationshipType =
    *  `VALID_RELATION_TYPES` and the web schema so it never leaks into
    *  callgraph-style impact/relationship surfaces. Emitted only under `--pdg`;
    *  a default analyze emits zero. */
-  | 'CALL_SUMMARY';
+  | 'CALL_SUMMARY'
+  /** 跨项目 HTTP 调用关系（Neo4j 全局代码图直接写入）：源为消费方的
+   *  Function/Method/File，目标为提供方的 Route；关系属性携带 method、path、
+   *  serviceName、matchType、confidence、sourceLine、updatedAt 等匹配证据。
+   *  由跨项目关联同步生成，不参与单仓索引写入。 */
+  | 'CROSS_REPO_CALL';
 
 export interface GraphNode {
   id: string;

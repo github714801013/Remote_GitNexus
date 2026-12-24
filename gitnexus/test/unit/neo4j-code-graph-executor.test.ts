@@ -9,7 +9,7 @@ vi.mock('../../src/core/neo4j/read-adapter.js', () => ({
   executeReadCypher: executeReadCypherMock,
 }));
 
-import { createNeo4jGroupExecutor } from '../../src/core/group/neo4j-graph-executor.js';
+import { createNeo4jCodeGraphExecutor } from '../../src/core/neo4j/code-graph-executor.js';
 import {
   CONTAINING_FILES_QUERY,
   CONTAINING_QUERY,
@@ -48,19 +48,19 @@ const lastCall = (): [string, Record<string, unknown>] => {
 const countRepoScopes = (cypher: string): number =>
   (cypher.match(/\{repoId: \$repoId\}/g) ?? []).length;
 
-describe('createNeo4jGroupExecutor', () => {
+describe('createNeo4jCodeGraphExecutor', () => {
   beforeEach(() => {
     executeReadCypherMock.mockReset();
     executeReadCypherMock.mockResolvedValue([]);
   });
 
   it('rejects an empty or missing repoId', () => {
-    expect(() => createNeo4jGroupExecutor('')).toThrow(/repoId/);
-    expect(() => createNeo4jGroupExecutor('   ')).toThrow(/repoId/);
+    expect(() => createNeo4jCodeGraphExecutor('')).toThrow(/repoId/);
+    expect(() => createNeo4jCodeGraphExecutor('   ')).toThrow(/repoId/);
   });
 
   it('translates CodeRelation wrappers and scopes every node for HANDLES_ROUTE_QUERY', async () => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
 
     await executor(HANDLES_ROUTE_QUERY);
 
@@ -79,7 +79,7 @@ describe('createNeo4jGroupExecutor', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-neo4j-http-'));
     try {
       executeReadCypherMock.mockResolvedValue([]);
-      const executor = createNeo4jGroupExecutor(REPO_ID);
+      const executor = createNeo4jCodeGraphExecutor(REPO_ID);
 
       await new HttpRouteExtractor().extract(executor, tmpDir, makeRepo(tmpDir));
 
@@ -101,7 +101,7 @@ describe('createNeo4jGroupExecutor', () => {
   });
 
   it('scopes every UNION ALL branch and translates labels()/offset(id()) for CONTAINING_QUERY', async () => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
 
     await executor(CONTAINING_QUERY, { filePath: 'src/a.ts' });
 
@@ -121,7 +121,7 @@ describe('createNeo4jGroupExecutor', () => {
   });
 
   it('keeps UNWIND and scopes all branches for CONTAINING_FILES_QUERY', async () => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
     const filePaths = ['src/a.ts', 'src/b.ts'];
 
     await executor(CONTAINING_FILES_QUERY, { filePaths });
@@ -135,7 +135,7 @@ describe('createNeo4jGroupExecutor', () => {
   });
 
   it('translates labels(n) IN allowlists and forwards named parameters for HTTP resolve queries', async () => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
 
     await executor(RESOLVE_BY_NAME_QUERY, { name: 'handler' });
     let [cypher, params] = lastCall();
@@ -175,7 +175,7 @@ describe('createNeo4jGroupExecutor', () => {
   });
 
   it('translates GraphQL and manifest exported query constants with scoped nodes', async () => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
 
     await executor(RESOLVE_METHOD_QUERY, { name: 'fetchWidget', filePath: 'src/w.ts', startLine: 4 });
     let [cypher, params] = lastCall();
@@ -212,7 +212,7 @@ describe('createNeo4jGroupExecutor', () => {
   });
 
   it('scopes every node in multi-node, OPTIONAL MATCH and UNION queries while keeping clauses', async () => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
 
     const optionalQuery = `
 MATCH (a:File)-[r:CodeRelation {type: 'FETCHES'}]->(b:Route)
@@ -250,7 +250,7 @@ RETURN DISTINCT b.id AS uid ORDER BY uid ASC LIMIT 5`;
   });
 
   it('translates scalar labels(), offset(id()) and preserves string literals', async () => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
 
     await executor(
       `MATCH (n:Function) WHERE n.filePath =~ '^.*//(x|y)$' RETURN labels(n) AS label ORDER BY offset(id(n)) ASC`,
@@ -265,7 +265,7 @@ RETURN DISTINCT b.id AS uid ORDER BY uid ASC LIMIT 5`;
   });
 
   it('forwards parameters unchanged, never interpolates them, and enforces executor repoId', async () => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
     const hostile = "src/' OR 1=1 //";
     const inputParams = { name: hostile, filePath: hostile, repoId: 'attacker-repo' };
 
@@ -279,7 +279,7 @@ RETURN DISTINCT b.id AS uid ORDER BY uid ASC LIMIT 5`;
   });
 
   it('maps plain rows and driver-like records to Record<string, unknown>[]', async () => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
 
     executeReadCypherMock.mockResolvedValueOnce([
       { uid: 'u1', name: 'handler', filePath: 'src/a.ts' },
@@ -299,7 +299,7 @@ RETURN DISTINCT b.id AS uid ORDER BY uid ASC LIMIT 5`;
   });
 
   it('propagates read adapter failures without swallowing them', async () => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
     executeReadCypherMock.mockRejectedValueOnce(new Error('Neo4j read failed'));
 
     await expect(executor(HANDLES_ROUTE_QUERY)).rejects.toThrow('Neo4j read failed');
@@ -318,7 +318,7 @@ RETURN DISTINCT b.id AS uid ORDER BY uid ASC LIMIT 5`;
       });
 
       const contracts = await new IncludeExtractor().extract(
-        createNeo4jGroupExecutor(REPO_ID),
+        createNeo4jCodeGraphExecutor(REPO_ID),
         tmpDir,
         makeRepo(tmpDir),
       );
@@ -360,8 +360,8 @@ RETURN DISTINCT b.id AS uid ORDER BY uid ASC LIMIT 5`;
       { from: 'repo-a', to: 'repo-b', type: 'custom', contract: 'mathlex::Expression', role: 'provider' },
     ];
     const executors = new Map([
-      ['repo-a', createNeo4jGroupExecutor('repo-a')],
-      ['repo-b', createNeo4jGroupExecutor('repo-b')],
+      ['repo-a', createNeo4jCodeGraphExecutor('repo-a')],
+      ['repo-b', createNeo4jCodeGraphExecutor('repo-b')],
     ]);
     executeReadCypherMock.mockImplementation(async () => [
       { uid: 'resolved-uid', name: 'resolved', filePath: 'src/resolved.ts' },
@@ -482,19 +482,19 @@ RETURN DISTINCT b.id AS uid ORDER BY uid ASC LIMIT 5`;
     ['write query', 'MATCH (n:File) DELETE n'],
     ['node pattern with repoId override', 'MATCH (n:File {repoId: $other}) RETURN n.id AS id'],
   ])('throws an explicit unsupported-query error for %s', async (_name, query) => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
 
-    await expect(executor(query)).rejects.toThrow(/不支持的 Neo4j 组图查询/);
+    await expect(executor(query)).rejects.toThrow(/不支持的 Neo4j 代码图查询/);
     expect(executeReadCypherMock).not.toHaveBeenCalled();
   });
 
   it('does not leak parameter values in translation error messages', async () => {
-    const executor = createNeo4jGroupExecutor(REPO_ID);
+    const executor = createNeo4jCodeGraphExecutor(REPO_ID);
     const secret = 'super-secret-password';
 
     await expect(
       executor("MATCH (n:Evil) WHERE n.name = $name RETURN n.id AS id", { name: secret }),
-    ).rejects.toThrow(/不支持的 Neo4j 组图查询/);
+    ).rejects.toThrow(/不支持的 Neo4j 代码图查询/);
 
     try {
       await executor("MATCH (n:Evil) WHERE n.name = $name RETURN n.id AS id", { name: secret });

@@ -47,6 +47,15 @@ describe('Neo4j schema statements', () => {
     expect(statements.indexes).toContain(
       'CREATE FULLTEXT INDEX method_fts IF NOT EXISTS FOR (n:`Method`) ON EACH [n.name, n.content, n.description]',
     );
+    expect(statements.indexes).toContain(
+      'CREATE INDEX gitnexus_Route_normalized_path IF NOT EXISTS FOR (n:`Route`) ON (n.normalizedPath)',
+    );
+    expect(statements.indexes).toContain(
+      'CREATE INDEX gitnexus_Route_service_normalized_path IF NOT EXISTS FOR (n:`Route`) ON (n.serviceName, n.normalizedPath)',
+    );
+    expect(statements.indexes).toContain(
+      'CREATE FULLTEXT INDEX cross_repo_http_calls_fts IF NOT EXISTS FOR (n:`CodeNode`) ON EACH [n.crossRepoHttpCallKeys]',
+    );
   });
 
   it('creates the CodeEmbedding constraint and vector index', async () => {

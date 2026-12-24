@@ -357,6 +357,88 @@ export class McpRepositoryPolicy {
     return { readOnlyRequiresRepo: false, mutatingRequiresRepo: true };
   }
 
+  private filterCrossRepoPayload(result: unknown): unknown {
+    if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+    const record = result as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(record, 'cross_repo')) return result;
+
+    const allowedNames = new Set(this.allowed.map((repo) => repo.name.toLowerCase()));
+    const allowedPaths = new Set(
+      this.allowed.flatMap((repo) => [repo.path, repo.path.toLowerCase()]),
+    );
+    const isAllowedRepo = (value: unknown): boolean => {
+      if (typeof value !== 'string' || !value.trim()) return true;
+      const lower = value.toLowerCase();
+      if (allowedNames.has(lower)) return true;
+      return allowedPaths.has(value) || allowedPaths.has(lower);
+    };
+    const repoIdentityKeys = [
+      'repoId',
+      'providerRepoId',
+      'consumerRepoId',
+      'targetRepoId',
+      'repo',
+      'repoPath',
+    ];
+    const filterValue = (value: unknown): unknown => {
+      if (Array.isArray(value)) {
+        return value.map(filterValue).filter((item) => item !== null);
+      }
+      if (!value || typeof value !== 'object') return value;
+      const obj = value as Record<string, unknown>;
+      for (const key of repoIdentityKeys) {
+        const identity = obj[key];
+        if (typeof identity === 'string' && identity.trim() && !isAllowedRepo(identity)) {
+          return null;
+        }
+      }
+      const next: Record<string, unknown> = {};
+      for (const [key, field] of Object.entries(obj)) {
+        if (key === 'matched_repos' && Array.isArray(field)) {
+          next[key] = field.filter((item) => typeof item === 'string' && isAllowedRepo(item));
+        } else if (Array.isArray(field)) {
+          next[key] = field.map(filterValue).filter((item) => item !== null);
+        } else if (field && typeof field === 'object') {
+          const filtered = filterValue(field);
+          if (filtered !== null) next[key] = filtered;
+        } else {
+          next[key] = field;
+        }
+      }
+      return next;
+    };
+
+    const filteredCrossRepo = filterValue(record.cross_repo);
+    const next: Record<string, unknown> = { ...record };
+    if (filteredCrossRepo && typeof filteredCrossRepo === 'object') {
+      const crossRepo = filteredCrossRepo as Record<string, unknown>;
+      if (Array.isArray(crossRepo.providers)) {
+        const providers = crossRepo.providers;
+        const repoIds = new Set(
+          providers
+            .map((provider) =>
+              provider && typeof provider === 'object'
+                ? (provider as Record<string, unknown>).repoId
+                : undefined,
+            )
+            .filter((repoId): repoId is string => typeof repoId === 'string' && repoId.length > 0),
+        );
+        const ambiguous = repoIds.size > 1;
+        crossRepo.ambiguous = ambiguous;
+        if (!ambiguous) crossRepo.candidates = [];
+      }
+      next.cross_repo = crossRepo;
+    } else {
+      next.cross_repo = filteredCrossRepo;
+    }
+    if (Array.isArray(record.matched_repos)) {
+      next.matched_repos = record.matched_repos.filter(
+        (item) => typeof item === 'string' && isAllowedRepo(item),
+      );
+    }
+    return next;
+  }
+
   private async callTool(
     backend: LocalBackend,
     method: string,
@@ -404,14 +486,20 @@ export class McpRepositoryPolicy {
       if (this.allowed.length === 0) return emptyAuthorizedQueryResult();
       if (this.allowed.length > 1) {
         // 个性化：省略 repo 时按授权范围聚合；内部聚合不受客户端 1–10 上限约束。
-        return backend.callTool(
+        const result = await backend.callTool(
           method,
           { ...(normalizedParams ?? {}), repo: this.allowed.map((repo) => repo.path) },
           { ...(context[0] ?? {}), internalRepositoryFanout: true },
         );
+        return this.filterCrossRepoPayload(result);
       }
     }
-    return backend.callTool(method, this.normalizeToolArgs(normalizedParams), ...context);
+    const result = await backend.callTool(
+      method,
+      this.normalizeToolArgs(normalizedParams),
+      ...context,
+    );
+    return this.filterCrossRepoPayload(result);
   }
 
   private async resolveRepo(

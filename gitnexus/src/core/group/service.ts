@@ -22,8 +22,7 @@ import {
 } from '../../storage/repo-manager.js';
 import { crossRepoCompleteness } from './completeness.js';
 import { recordedMatchStages, recordedRepoList } from './completeness.js';
-import { AUTO_GLOBAL_GROUP_NAME, isAutoGlobalGroup, resolveGroupConfig } from './auto-group.js';
-import { GroupNotFoundError } from './config-parser.js';
+import { GroupNotFoundError, loadGroupConfig } from './config-parser.js';
 import {
   fileMatchesServicePrefix,
   normalizeServicePrefix,
@@ -35,9 +34,6 @@ import { getDefaultGitnexusDir, getGroupDir, listGroups, readContractRegistry } 
 // native tree-sitter binding; a static import here puts all of that on MCP
 // server startup, which never syncs.
 import { logger } from '../logger.js';
-import { isNeo4jBackendEnabled } from '../neo4j/config.js';
-import { NO_GROUP_ASSOCIATION_ERROR } from '../neo4j/group-association-schema.js';
-import { loadGroupRegistryForRead } from './association-source.js';
 import type {
   ContractRegistry,
   CrossLink,
@@ -320,16 +316,6 @@ function registryIdentifies(entries: RegistryEntry[], registryName: string): boo
   });
 }
 
-async function loadNeo4jGroupRegistry(
-  name: string,
-): Promise<
-  | { ok: true; registry: ContractRegistry; skippedCorrupt: number; suppressionUnreadable: boolean }
-  | { ok: false; error: string }
-> {
-  const loaded = await loadGroupRegistryForRead(name);
-  return loaded ?? { ok: false, error: NO_GROUP_ASSOCIATION_ERROR(name) };
-}
-
 async function loadContractRegistryResilient(
   groupDir: string,
 ): Promise<
@@ -552,16 +538,12 @@ export class GroupService {
     const name = typeof params.name === 'string' ? params.name.trim() : '';
     if (!name) {
       const groups = await listGroups();
-      const hasExplicitGlobal = groups.includes(AUTO_GLOBAL_GROUP_NAME);
-      return {
-        groups: hasExplicitGlobal ? groups : [...groups, AUTO_GLOBAL_GROUP_NAME],
-        ...(hasExplicitGlobal ? {} : { autoGroups: [AUTO_GLOBAL_GROUP_NAME] }),
-      };
+      return { groups };
     }
-    const gitnexusDir = getDefaultGitnexusDir();
+    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
     let config: GroupConfig;
     try {
-      config = await resolveGroupConfig(name, gitnexusDir);
+      config = await loadGroupConfig(groupDir);
     } catch (err) {
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
@@ -572,7 +554,6 @@ export class GroupService {
       description: config.description,
       repos: config.repos,
       links: config.links,
-      ...(isAutoGlobalGroup(name, gitnexusDir) ? { auto: true } : {}),
     };
   }
 
@@ -586,11 +567,10 @@ export class GroupService {
     if ('error' in exactOnly) return exactOnly;
     const retired = rejectRetiredSyncParams(params);
     if (retired) return retired;
-    const gitnexusDir = getDefaultGitnexusDir();
-    const groupDir = getGroupDir(gitnexusDir, name);
+    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
     let config: GroupConfig;
     try {
-      config = await resolveGroupConfig(name, gitnexusDir);
+      config = await loadGroupConfig(groupDir);
     } catch (err) {
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
@@ -639,7 +619,6 @@ export class GroupService {
       // can otherwise see contract counts that disagree with this payload, with
       // nothing here explaining why the write was skipped.
       registryOutcome: result.registryOutcome,
-      storageBackend: result.storageBackend,
       // Data-quality signals surfaced from the sync run: links whose provider
       // endpoint never resolved to a graph symbol, per-repo extraction
       // failures with reasons, and operator warnings (e.g. bridge.lbug write
@@ -654,29 +633,8 @@ export class GroupService {
   async groupContracts(params: Record<string, unknown>): Promise<unknown> {
     const name = String(params.name ?? '').trim();
     if (!name) return { error: 'name is required' };
-    const gitnexusDir = getDefaultGitnexusDir();
-    const groupDir = getGroupDir(gitnexusDir, name);
-    // 显式 group.yaml 存在时保持既有“按产物读取”行为；无显式配置时经统一入口校验
-    // missing 组与自动 global 组。
-    let hasExplicitConfig = true;
-    try {
-      await fsp.stat(path.join(groupDir, 'group.yaml'));
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-      hasExplicitConfig = false;
-    }
-    if (!hasExplicitConfig) {
-      try {
-        await resolveGroupConfig(name, gitnexusDir);
-      } catch (err) {
-        if (err instanceof GroupNotFoundError)
-          return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
-        throw err;
-      }
-    }
-    const loaded = isNeo4jBackendEnabled()
-      ? await loadNeo4jGroupRegistry(name)
-      : await loadContractRegistryResilient(groupDir);
+    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
+    const loaded = await loadContractRegistryResilient(groupDir);
     if (loaded.ok === false) {
       if (loaded.error.includes('No contracts.json')) {
         return { error: `No contracts.json for group "${name}". Run group_sync first.` };
@@ -784,9 +742,10 @@ export class GroupService {
     }
     const chain_depth = parsedChainDepth.value;
 
+    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
     let config: GroupConfig;
     try {
-      config = await resolveGroupConfig(name, getDefaultGitnexusDir());
+      config = await loadGroupConfig(groupDir);
     } catch (e) {
       if (e instanceof GroupNotFoundError)
         return {
@@ -803,19 +762,6 @@ export class GroupService {
         error: e instanceof Error ? e.message : String(e),
         results: [],
       };
-    }
-
-    if (isNeo4jBackendEnabled()) {
-      const loaded = await loadNeo4jGroupRegistry(name);
-      if (loaded.ok === false) {
-        return {
-          group: name,
-          target: target || uid,
-          service: servicePrefix,
-          error: loaded.error,
-          results: [],
-        };
-      }
     }
 
     const memberEntries = Object.entries(config.repos).filter(([repoPath]) =>
@@ -903,18 +849,14 @@ export class GroupService {
     const chain_depth = parsedChainDepth.value;
     const subgroup = typeof params.subgroup === 'string' ? params.subgroup : undefined;
     const subgroupExact = params.subgroupExact === true;
+    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
     let config: GroupConfig;
     try {
-      config = await resolveGroupConfig(name, getDefaultGitnexusDir());
+      config = await loadGroupConfig(groupDir);
     } catch (err) {
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
       throw err;
-    }
-
-    if (isNeo4jBackendEnabled()) {
-      const loaded = await loadNeo4jGroupRegistry(name);
-      if (loaded.ok === false) return { error: loaded.error };
     }
 
     const memberEntries = Object.entries(config.repos).filter(([repoPath]) =>
@@ -1008,24 +950,16 @@ export class GroupService {
   async groupStatus(params: Record<string, unknown>): Promise<unknown> {
     const name = String(params.name ?? '').trim();
     if (!name) return { error: 'name is required' };
-    const gitnexusDir = getDefaultGitnexusDir();
-    const groupDir = getGroupDir(gitnexusDir, name);
+    const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
     let config: GroupConfig;
     try {
-      config = await resolveGroupConfig(name, gitnexusDir);
+      config = await loadGroupConfig(groupDir);
     } catch (err) {
       if (err instanceof GroupNotFoundError)
         return { error: `Group "${name}" not found. Run group_list to see configured groups.` };
       throw err;
     }
-    let registry: ContractRegistry | null;
-    if (isNeo4jBackendEnabled()) {
-      const loaded = await loadNeo4jGroupRegistry(name);
-      if (loaded.ok === false) return { error: loaded.error };
-      registry = loaded.registry;
-    } else {
-      registry = await readContractRegistry(groupDir);
-    }
+    const registry = await readContractRegistry(groupDir);
 
     /**
      * The STRICT global-registry read, deliberately — this is the one caller

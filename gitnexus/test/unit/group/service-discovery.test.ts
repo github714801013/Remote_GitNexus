@@ -19,7 +19,6 @@ import {
   buildProviderIndex,
   buildNoisyContractFilter,
   DEFAULT_NOISY_HTTP_PATHS,
-  AUTO_GROUP_MATCHING_DEFAULTS,
 } from '../../../src/core/group/matching.js';
 import type { ServiceBoundary } from '../../../src/core/group/service-boundary-detector.js';
 import type { StoredContract, MatchingConfig } from '../../../src/core/group/types.js';
@@ -532,7 +531,7 @@ describe('服务级匹配与过滤', () => {
 });
 
 describe('噪声过滤默认值', () => {
-  it('导出健康检查路径默认值与自动全局组默认匹配配置', () => {
+  it('导出健康检查路径默认值并过滤健康检查与纯参数路径', () => {
     expect(DEFAULT_NOISY_HTTP_PATHS).toEqual([
       '/health',
       '/healthz',
@@ -542,12 +541,11 @@ describe('噪声过滤默认值', () => {
       '/liveness',
       '/actuator/health',
     ]);
-    expect(AUTO_GROUP_MATCHING_DEFAULTS.exclude_links_paths).toEqual(
-      DEFAULT_NOISY_HTTP_PATHS,
-    );
-    expect(AUTO_GROUP_MATCHING_DEFAULTS.exclude_links_param_only_paths).toBe(true);
 
-    const noisy = buildNoisyContractFilter(AUTO_GROUP_MATCHING_DEFAULTS);
+    const noisy = buildNoisyContractFilter({
+      exclude_links_paths: [...DEFAULT_NOISY_HTTP_PATHS],
+      exclude_links_param_only_paths: true,
+    });
     expect(noisy('http::GET::/health')).toBe(true);
     expect(noisy('http::GET::/actuator/health')).toBe(true);
     expect(noisy('http::GET::/{param}')).toBe(true);

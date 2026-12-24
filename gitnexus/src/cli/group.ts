@@ -1,7 +1,7 @@
 // gitnexus/src/cli/group.ts
 import { createRequire } from 'node:module';
 import type { Command } from 'commander';
-import type { RegistryWriteOutcome, StorageBackend } from '../core/group/sync.js';
+import type { RegistryWriteOutcome } from '../core/group/sync.js';
 import type { MatchType } from '../core/group/types.js';
 import { logger } from '../core/logger.js';
 import { formatIndexStatusCell } from './group-status-format.js';
@@ -32,64 +32,6 @@ function optionalUnitInterval(raw: FlagValue, flag: string): number | undefined 
   return n;
 }
 
-/** 按存储后端与实际写入结果生成 `group sync` 结果说明；无需输出时返回 null。 */
-export function formatGroupSyncOutcomeLine(
-  outcome: RegistryWriteOutcome,
-  storageBackend: StorageBackend,
-  counts: { contracts: number; crossLinks: number },
-): string | null {
-  if (storageBackend === 'neo4j') {
-    // 按联合类型穷举，新增结果状态若遗漏会在编译期报错，避免静默不输出。
-    const OUTCOME_LINE: Record<RegistryWriteOutcome, string | null> = {
-      written:
-        `\nWrote Neo4j group association (${counts.contracts} contracts, ` +
-        `${counts.crossLinks} cross-links)`,
-      preserved:
-        `\nKept the previous Neo4j group association — no repo in this group could be read.` +
-        `\n  Nothing was written to Neo4j for this run. Fix the repos above and re-run.`,
-      superseded:
-        `\nDid NOT touch the Neo4j group association — no repo in this group could be read,` +
-        `\n  and this run wrote nothing. Fix the repos above and re-run.`,
-      'no-prior-registry':
-        `\nDid NOT write a Neo4j group association — no repo in this group could be read,` +
-        `\n  and there is no previous association to fall back on. Fix the repos above and re-run.`,
-      // Nothing to say: the caller asked for no write.
-      'not-attempted': null,
-    };
-    return OUTCOME_LINE[outcome];
-  }
-  // Driven by what actually happened to the file. This line used to be
-  // unconditional, so a run that deliberately preserved the previous
-  // registry still announced `Wrote contracts.json (0 contracts, 0
-  // cross-links)` — a confident false statement about persisted state, on
-  // the exact path this command exists to make legible.
-  // Exhaustive by construction: a `Record` keyed on the union means a
-  // new outcome fails the build here instead of printing nothing, which
-  // is what previously pushed a distinct state into `preserved` and made
-  // this summary false on one of the two branches it then covered.
-  const OUTCOME_LINE: Record<RegistryWriteOutcome, string | null> = {
-    written:
-      `\nWrote contracts.json (${counts.contracts} contracts, ` +
-      `${counts.crossLinks} cross-links)`,
-    preserved:
-      `\nKept the previous contracts.json — no repo in this group could be read.` +
-      `\n  Its contracts and cross-links are unchanged; only the unreadable/missing` +
-      `\n  repo lists were refreshed to describe THIS run. Fix the repos above and re-run.`,
-    superseded:
-      `\nDid NOT touch contracts.json — no repo in this group could be read, and another` +
-      `\n  sync replaced the file while this one waited for the group lock. That sync's` +
-      `\n  result stands and this run's repo lists were NOT recorded: they describe a` +
-      `\n  group state older than what is on disk. Fix the repos above and re-run.`,
-    'no-prior-registry':
-      `\nDid NOT write contracts.json — no repo in this group could be read,` +
-      `\n  and there is no previous contracts.json to fall back on. Fix the repos` +
-      `\n  above and re-run.`,
-    // Nothing to say: the caller asked for no write.
-    'not-attempted': null,
-  };
-  return OUTCOME_LINE[outcome];
-}
-
 export function registerGroupCommands(program: Command): void {
   const group = program
     .command('group')
@@ -113,15 +55,13 @@ export function registerGroupCommands(program: Command): void {
     )
     .action(async (groupName: string, groupPath: string, registryName: string) => {
       const { getGroupDir, getDefaultGitnexusDir } = await import('../core/group/storage.js');
-      const { resolveGroupConfig } = await import('../core/group/auto-group.js');
+      const { loadGroupConfig } = await import('../core/group/config-parser.js');
       const path = await import('node:path');
       const fs = await import('node:fs/promises');
-      const gitnexusDir = getDefaultGitnexusDir();
-      const groupDir = getGroupDir(gitnexusDir, groupName);
-      const config = await resolveGroupConfig(groupName, gitnexusDir);
+      const groupDir = getGroupDir(getDefaultGitnexusDir(), groupName);
+      const config = await loadGroupConfig(groupDir);
       config.repos[groupPath] = registryName;
 
-      await fs.mkdir(groupDir, { recursive: true });
       await fs.writeFile(path.join(groupDir, 'group.yaml'), yaml.dump(config), 'utf-8');
       console.log(`Added ${registryName} as "${groupPath}" to group "${groupName}"`);
       console.log(`Run: gitnexus group sync ${groupName}`);
@@ -132,19 +72,17 @@ export function registerGroupCommands(program: Command): void {
     .description('Remove a repo from a group')
     .action(async (groupName: string, repoPath: string) => {
       const { getGroupDir, getDefaultGitnexusDir } = await import('../core/group/storage.js');
-      const { resolveGroupConfig } = await import('../core/group/auto-group.js');
+      const { loadGroupConfig } = await import('../core/group/config-parser.js');
       const path = await import('node:path');
       const fs = await import('node:fs/promises');
-      const gitnexusDir = getDefaultGitnexusDir();
-      const groupDir = getGroupDir(gitnexusDir, groupName);
-      const config = await resolveGroupConfig(groupName, gitnexusDir);
+      const groupDir = getGroupDir(getDefaultGitnexusDir(), groupName);
+      const config = await loadGroupConfig(groupDir);
       if (!(repoPath in config.repos)) {
         logger.error(`Repo path "${repoPath}" not found in group "${groupName}"`);
         process.exitCode = 1;
         return;
       }
       delete config.repos[repoPath];
-      await fs.mkdir(groupDir, { recursive: true });
       await fs.writeFile(path.join(groupDir, 'group.yaml'), yaml.dump(config), 'utf-8');
       console.log(`Removed "${repoPath}" from group "${groupName}"`);
     });
@@ -153,27 +91,22 @@ export function registerGroupCommands(program: Command): void {
     .command('list [name]')
     .description('List all groups or details of one')
     .action(async (name?: string) => {
-      const { listGroups, getDefaultGitnexusDir } = await import('../core/group/storage.js');
-      const { AUTO_GLOBAL_GROUP_NAME, isAutoGlobalGroup, resolveGroupConfig } =
-        await import('../core/group/auto-group.js');
-      const gitnexusDir = getDefaultGitnexusDir();
+      const { listGroups, getDefaultGitnexusDir, getGroupDir } =
+        await import('../core/group/storage.js');
       if (!name) {
         const groups = await listGroups();
-        const auto = isAutoGlobalGroup(AUTO_GLOBAL_GROUP_NAME, gitnexusDir);
-        if (groups.length === 0 && !auto) {
+        if (groups.length === 0) {
           console.log('No groups configured. Create one with: gitnexus group create <name>');
           return;
         }
         console.log('Groups:');
         groups.forEach((g) => console.log(`  ${g}`));
-        if (auto && !groups.includes(AUTO_GLOBAL_GROUP_NAME)) {
-          console.log(`  ${AUTO_GLOBAL_GROUP_NAME} (auto)`);
-        }
         return;
       }
-      const config = await resolveGroupConfig(name, gitnexusDir);
-      const auto = isAutoGlobalGroup(name, gitnexusDir);
-      console.log(`Group: ${config.name}${auto ? ' (auto)' : ''}`);
+      const { loadGroupConfig } = await import('../core/group/config-parser.js');
+      const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
+      const config = await loadGroupConfig(groupDir);
+      console.log(`Group: ${config.name}`);
       if (config.description) console.log(`Description: ${config.description}`);
       console.log(`\nRepos (${Object.keys(config.repos).length}):`);
       for (const [p, id] of Object.entries(config.repos)) {
@@ -191,22 +124,31 @@ export function registerGroupCommands(program: Command): void {
     .command('status <name>')
     .description('Check staleness of group and repos')
     .action(async (name: string) => {
+      const { readContractRegistry, getGroupDir, getDefaultGitnexusDir } =
+        await import('../core/group/storage.js');
       const { LocalBackend } = await import('../mcp/local/local-backend.js');
+
+      const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
 
       const backend = new LocalBackend();
       try {
         await backend.init();
         const raw = await backend.getGroupService().groupStatus({ name });
-        // Checked before the header is printed: for a name no group is configured under,
-        // the header would say "never synced".
+        // Checked before the contracts file is read and the header printed
+        // from it: for a name no group is configured under, the header would
+        // say "never synced", or give the date of a contracts file left behind.
         if (raw && typeof raw === 'object' && 'error' in raw) {
           logger.error(String((raw as { error: string }).error));
           process.exitCode = 1;
           return;
         }
 
+        const registry = await readContractRegistry(groupDir);
+        console.log(
+          `Group: ${name}${registry ? ` (last sync: ${registry.generatedAt})` : ' (never synced)'}\n`,
+        );
+
         const st = raw as {
-          lastSync?: string | null;
           repos?: Record<
             string,
             {
@@ -228,10 +170,6 @@ export function registerGroupCommands(program: Command): void {
           unreadableRepos?: string[];
           suppressedMatchStages?: string[];
         };
-
-        console.log(
-          `Group: ${name}${st.lastSync ? ` (last sync: ${st.lastSync})` : ' (never synced)'}\n`,
-        );
 
         console.log('  Repo index / contracts staleness:');
         for (const [repoPath, row] of Object.entries(st.repos || {})) {
@@ -311,14 +249,13 @@ export function registerGroupCommands(program: Command): void {
     .option('--json', 'JSON output')
     .action(async (name: string, opts: Record<string, boolean | undefined>) => {
       const { getGroupDir, getDefaultGitnexusDir } = await import('../core/group/storage.js');
-      const { resolveGroupConfig } = await import('../core/group/auto-group.js');
+      const { loadGroupConfig } = await import('../core/group/config-parser.js');
       const { syncGroup, formatGroupSyncAmbiguousError } = await import('../core/group/sync.js');
       const { GroupSyncLockError } = await import('../core/group/group-lock.js');
       const { RegistryAmbiguousTargetError } = await import('../storage/repo-manager.js');
 
-      const gitnexusDir = getDefaultGitnexusDir();
-      const groupDir = getGroupDir(gitnexusDir, name);
-      const config = await resolveGroupConfig(name, gitnexusDir);
+      const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
+      const config = await loadGroupConfig(groupDir);
 
       console.log(`Syncing group "${name}" (${Object.keys(config.repos).length} repos)...\n`);
 
@@ -404,12 +341,36 @@ export function registerGroupCommands(program: Command): void {
           console.log(`  ${label} ${count} cross-links${confidence}`);
         }
         console.log(`  ${'unmatched:'.padEnd(10)} ${result.unmatched.length} contracts`);
-        // Driven by what actually happened to the file or Neo4j association.
-        const line = formatGroupSyncOutcomeLine(
-          result.registryOutcome,
-          result.storageBackend,
-          { contracts: result.contracts.length, crossLinks: result.crossLinks.length },
-        );
+        // Driven by what actually happened to the file. This line used to be
+        // unconditional, so a run that deliberately preserved the previous
+        // registry still announced `Wrote contracts.json (0 contracts, 0
+        // cross-links)` — a confident false statement about persisted state, on
+        // the exact path this command exists to make legible.
+        // Exhaustive by construction: a `Record` keyed on the union means a
+        // new outcome fails the build here instead of printing nothing, which
+        // is what previously pushed a distinct state into `preserved` and made
+        // this summary false on one of the two branches it then covered.
+        const OUTCOME_LINE: Record<RegistryWriteOutcome, string | null> = {
+          written:
+            `\nWrote contracts.json (${result.contracts.length} contracts, ` +
+            `${result.crossLinks.length} cross-links)`,
+          preserved:
+            `\nKept the previous contracts.json — no repo in this group could be read.` +
+            `\n  Its contracts and cross-links are unchanged; only the unreadable/missing` +
+            `\n  repo lists were refreshed to describe THIS run. Fix the repos above and re-run.`,
+          superseded:
+            `\nDid NOT touch contracts.json — no repo in this group could be read, and another` +
+            `\n  sync replaced the file while this one waited for the group lock. That sync's` +
+            `\n  result stands and this run's repo lists were NOT recorded: they describe a` +
+            `\n  group state older than what is on disk. Fix the repos above and re-run.`,
+          'no-prior-registry':
+            `\nDid NOT write contracts.json — no repo in this group could be read,` +
+            `\n  and there is no previous contracts.json to fall back on. Fix the repos` +
+            `\n  above and re-run.`,
+          // Nothing to say: the caller asked for no write.
+          'not-attempted': null,
+        };
+        const line = OUTCOME_LINE[result.registryOutcome];
         if (line) console.log(line);
       }
     });

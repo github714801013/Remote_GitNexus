@@ -4537,6 +4537,17 @@ export class LocalBackend {
       };
     }
     const refreshed = this.resolveRepoFromCache(repo.repoPath) ?? repo;
+    try {
+      const { isNeo4jBackendEnabled } = await import('../../core/neo4j/config.js');
+      if (isNeo4jBackendEnabled()) {
+        const { scheduleCrossRepoAssociation } = await import(
+          '../../core/neo4j/cross-repo-coordinator.js'
+        );
+        scheduleCrossRepoAssociation({ repoId: refreshed.name, repoPath: refreshed.repoPath });
+      }
+    } catch (e) {
+      logQueryError('refresh:cross-repo-schedule', e);
+    }
     return {
       status: 'refreshed',
       repo: refreshed.name,
@@ -4734,6 +4745,37 @@ export class LocalBackend {
       if (!selected.has(key)) selected.set(key, { ...repo, repoPath });
     }
     const repos = [...selected.values()];
+    const { isNeo4jBackendEnabled } = await import('../../core/neo4j/config.js');
+    if (isNeo4jBackendEnabled()) {
+      const { parseCrossRepoApiQuery, queryCrossRepoApi } = await import(
+        '../../core/neo4j/cross-repo-query.js'
+      );
+      const crossRepoQuery = parseCrossRepoApiQuery(rawQuery);
+      if (crossRepoQuery) {
+        const result = await queryCrossRepoApi(crossRepoQuery, {
+          ...(params.limit !== undefined ? { limit: limit.value } : {}),
+        });
+        if (
+          result.cross_repo.providers.length > 0 ||
+          result.cross_repo.callers.length > 0 ||
+          result.cross_repo.candidates.length > 0
+        ) {
+          return {
+            repos: repos.map((repo) => repo.repoPath),
+            processes: result.processes,
+            process_symbols: result.process_symbols,
+            definitions: result.definitions,
+            matches: result.matches,
+            matched_repos: result.matched_repos,
+            per_repo: [],
+            partial: false,
+            timing: result.timing,
+            cross_repo: result.cross_repo,
+            associationStatus: result.associationStatus,
+          };
+        }
+      }
+    }
     const results = await mapConcurrent(
       repos,
       async (repo): Promise<RepositoryQueryResult> => {
@@ -4860,6 +4902,24 @@ export class LocalBackend {
     const requestedChainDepth = parsedChainDepth.value;
     const { isNeo4jBackendEnabled } = await import('../../core/neo4j/config.js');
     const neo4jBackendEnabled = isNeo4jBackendEnabled();
+    if (neo4jBackendEnabled) {
+      const { parseCrossRepoApiQuery, queryCrossRepoApi } = await import(
+        '../../core/neo4j/cross-repo-query.js'
+      );
+      const crossRepoQuery = parseCrossRepoApiQuery(rawQuery);
+      if (crossRepoQuery) {
+        const result = await queryCrossRepoApi(crossRepoQuery, {
+          ...(params.limit !== undefined ? { limit: processLimit } : {}),
+        });
+        if (
+          result.cross_repo.providers.length > 0 ||
+          result.cross_repo.callers.length > 0 ||
+          result.cross_repo.candidates.length > 0
+        ) {
+          return result;
+        }
+      }
+    }
     // Neo4j 是远程后端，任何情况下都不能打开每个仓库的 LadybugDB 连接池。
     // 在 query 入口显式拦截，避免仅依赖 ensureInitialized() 内部提前返回。
     if (!neo4jBackendEnabled) {
@@ -7391,6 +7451,14 @@ export class LocalBackend {
         return cats;
       };
 
+      let crossRepo: any;
+      try {
+        const { readCrossRepoContext } = await import('../../core/neo4j/cross-repo-query.js');
+        crossRepo = await readCrossRepoContext(repo.name, symId);
+      } catch (e) {
+        logQueryError('context:cross-repo', e);
+      }
+
       return {
         status: 'found',
         symbol: {
@@ -7413,6 +7481,7 @@ export class LocalBackend {
           step_index: r.step,
           step_count: r.stepCount,
         })),
+        ...(crossRepo ? { cross_repo: crossRepo } : {}),
       };
     }
 
@@ -9534,6 +9603,17 @@ export class LocalBackend {
     const fromSym = fromOutcome.symbol;
     const toSym = toOutcome.symbol;
 
+    let crossRepo: any;
+    try {
+      const { isNeo4jBackendEnabled } = await import('../../core/neo4j/config.js');
+      if (isNeo4jBackendEnabled()) {
+        const { readCrossRepoTrace } = await import('../../core/neo4j/cross-repo-query.js');
+        crossRepo = await readCrossRepoTrace(repo.name, fromSym.id, toSym.id);
+      }
+    } catch (e) {
+      logQueryError('trace:cross-repo', e);
+    }
+
     if (fromSym.id === toSym.id) {
       return {
         status: 'ok',
@@ -9542,6 +9622,7 @@ export class LocalBackend {
         hopCount: 0,
         hops: [{ name: fromSym.name, filePath: fromSym.filePath, startLine: fromSym.startLine }],
         edges: [],
+        ...(crossRepo ? { cross_repo: crossRepo } : {}),
       };
     }
 
@@ -9702,6 +9783,7 @@ export class LocalBackend {
         hopCount: edges.length,
         hops: path,
         edges,
+        ...(crossRepo ? { cross_repo: crossRepo } : {}),
       };
     }
 
@@ -9730,6 +9812,7 @@ export class LocalBackend {
       furthest: lastReached ? { ...lastReached, depth: reachedDepth } : null,
       ...(truncated || depthLimited ? { truncated: true } : {}),
       suggestion,
+      ...(crossRepo ? { cross_repo: crossRepo } : {}),
     };
   }
 
@@ -9817,6 +9900,17 @@ export class LocalBackend {
         risk = 'MEDIUM';
       }
 
+      let crossRepo: any;
+      try {
+        const { readCrossRepoImpact } = await import('../../core/neo4j/cross-repo-query.js');
+        crossRepo = await readCrossRepoImpact(repo.name, params.target_uid || target, {
+          filePath: params.file_path,
+          kind: params.kind,
+        });
+      } catch (e) {
+        logQueryError('impact:cross-repo', e);
+      }
+
       return {
         target: { name: target },
         direction,
@@ -9828,6 +9922,7 @@ export class LocalBackend {
           totalAffected: rows.length,
         },
         byDepth,
+        ...(crossRepo ? { cross_repo: crossRepo } : {}),
       };
     }
 

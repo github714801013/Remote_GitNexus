@@ -13,6 +13,8 @@ import {
 } from '../../storage/repo-manager.js';
 import { embeddingsFromGitnexusRc } from '../gitnexus-rc-embeddings.js';
 import { getAutoSyncRepoIdentity } from './config.js';
+import { isNeo4jBackendEnabled } from '../neo4j/config.js';
+import { scheduleCrossRepoAssociation } from '../neo4j/cross-repo-coordinator.js';
 import { extractRepoNameFromRemoteUrl } from './repo.js';
 import { cloneOrPull, runGit } from '../../server/git-clone.js';
 import { resolveConfiguredCloneRoot } from './path-security.js';
@@ -365,12 +367,22 @@ export async function runAutoSyncOnce(
           repoResult.targetDir,
           repoResult.branch,
         );
+        const repoIdentity = getAutoSyncRepoIdentity(
+          repoResult.remoteUrl,
+          config.allowedHosts,
+        );
         await deps.registerRepo(repoResult.targetDir, meta, {
-          name: getAutoSyncRepoIdentity(repoResult.remoteUrl, config.allowedHosts),
+          name: repoIdentity,
           // Omitted rather than passed as undefined, so a primary index is
           // registered with the same option shape it had before this branch.
           ...(placement.branch ? { branch: placement.branch } : {}),
         });
+        if (isNeo4jBackendEnabled()) {
+          scheduleCrossRepoAssociation({
+            repoId: repoIdentity,
+            repoPath: repoResult.targetDir,
+          });
+        }
         result.analyzed += 1;
       } catch (err: unknown) {
         analyzeStatus = 'failed';
