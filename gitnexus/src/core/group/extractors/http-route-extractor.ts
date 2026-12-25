@@ -174,58 +174,60 @@ interface FileSymbols {
 // named handler when it is defined in a file OTHER than its route registration —
 // and only honored when the result is unique (see resolveSymbolByNameUnique).
 //
-// Label filtering uses `labels(n) IN [...]` rather than the openCypher
-// disjunction `MATCH (n:A|B|C)`. NOTE: this 3-label set (Function/Method/
-// CodeElement) actually PARSES — LadybugDB only rejects a disjunction that
-// names a reserved keyword (e.g. `Macro`, `Union`) or a missing node table,
-// neither of which applies here. So this query was NOT broken by #2325; it
-// uses the `labels(n) IN` form for consistency with the manifest custom-branch
-// fix (which WAS broken) and to stay immune if a reserved-keyword label is
-// added later. `labels(n)` returns the node's single label as a string here, so
-// `IN [...]` is an exact allowlist. (Exported so integration tests can run the
-// exact production query against a real LadybugDB — the bug shipped because no
-// test ran these strings against the real parser.)
+// Each label is a separate branch so the Neo4j executor scopes (n:Label) with
+// repoId and can use the label's (repoId, name) index; a label-free labels(n)
+// predicate becomes an AllNodesScan on Neo4j. `UNION` deduplicates rows if a node
+// carries more than one label. The three labels contain no reserved keyword, so
+// explicit labels avoid the #2325 LadybugDB parser issue. Exported so integration
+// tests can run the exact production query against a real LadybugDB.
 //
 // `n.filePath <> ''` excludes synthetic non-source `CodeElement` nodes that
 // carry no real file — ORM model/table nodes (orm.ts emits `filePath: ''`) and
 // similar — so a handler name colliding with an ORM model neither resolves to a
 // degenerate edge-less node NOR inflates the uniqueness count and masks the real
-// handler. `LIMIT 2` bounds materialization: distinguishing unique (1) from
-// ambiguous (>=2) never needs more than two rows (the count guard stays exact).
+// handler. `LIMIT 2` per branch bounds materialization (at most 6 rows total):
+// distinguishing unique (1) from ambiguous (>=2) never needs more than two rows
+// from any branch (the count guard stays exact).
 //
 // determinism: probe — uniqueness discriminator, not a window. `toResolvedSymbol`
 // reads row 0 only when `rows.length === 1`; a 2-row result is discarded whole,
 // so WHICH two rows came back can never reach a caller.
-export const RESOLVE_BY_NAME_QUERY = `
-MATCH (n) WHERE labels(n) IN ['Function','Method','CodeElement']
-  AND n.name = $name AND n.filePath <> ''
+const RESOLVE_SYMBOL_LABELS = ['Function', 'Method', 'CodeElement'] as const;
+
+function resolveSymbolQuery(predicate: string): string {
+  const branches = RESOLVE_SYMBOL_LABELS.map(
+    (label) => `
+MATCH (n:${label}) WHERE ${predicate}
 RETURN n.id AS uid, n.name AS name, n.filePath AS filePath
-LIMIT 2`;
+LIMIT 2`,
+  );
+  return branches.join('\nUNION');
+}
+
+export const RESOLVE_BY_NAME_QUERY = resolveSymbolQuery(
+  "n.name = $name AND n.filePath <> ''",
+);
 
 // Resolve an IMPORTED handler by pinning it to the import's target module: the
 // declared export `$name` whose file is the module the handler was imported from
 // (`$filePaths` contains exact source-file and directory-index candidates). This is
 // the precise rung — it survives aliases and local same-name collisions that a
 // repo-wide name lookup cannot, and only resolves on a unique match within that
-// module. `LIMIT 2` keeps the uniqueness count exact (see RESOLVE_BY_NAME_QUERY).
+// module. Per-branch `LIMIT 2` keeps the uniqueness count exact (see RESOLVE_BY_NAME_QUERY).
 //
 // determinism: probe — uniqueness discriminator, not a window. Same consumer as
 // RESOLVE_BY_NAME_QUERY: `toResolvedSymbol` reads row 0 only when exactly one row
 // came back, and discards a 2-row result whole.
-export const RESOLVE_IN_MODULE_QUERY = `
-MATCH (n) WHERE labels(n) IN ['Function','Method','CodeElement']
-  AND n.name = $name AND (n.filePath STARTS WITH $fileDot OR n.filePath STARTS WITH $fileSlash)
-RETURN n.id AS uid, n.name AS name, n.filePath AS filePath
-LIMIT 2`;
+export const RESOLVE_IN_MODULE_QUERY = resolveSymbolQuery(
+  'n.name = $name AND (n.filePath STARTS WITH $fileDot OR n.filePath STARTS WITH $fileSlash)',
+);
 
 // determinism: probe — uniqueness discriminator, not a window. The consumer
 // accepts exactly one row and rejects a 2-row result whole, so row identity
 // cannot affect the resolution decision.
-export const RESOLVE_IN_EXACT_MODULE_QUERY = `
-MATCH (n) WHERE labels(n) IN ['Function','Method','CodeElement']
-  AND n.name = $name AND n.filePath IN $filePaths
-RETURN n.id AS uid, n.name AS name, n.filePath AS filePath
-LIMIT 2`;
+export const RESOLVE_IN_EXACT_MODULE_QUERY = resolveSymbolQuery(
+  'n.name = $name AND n.filePath IN $filePaths',
+);
 
 // Source-file extensions an import specifier may resolve to (stripped before
 // building the module file-prefix so `./h/users` and `./h/users.ts` agree).

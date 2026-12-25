@@ -134,18 +134,21 @@ describe('createNeo4jCodeGraphExecutor', () => {
     expect(params).toEqual({ filePaths, repoId: REPO_ID });
   });
 
-  it('translates labels(n) IN allowlists and forwards named parameters for HTTP resolve queries', async () => {
+  it('translates HTTP resolve queries into label-scoped UNION branches for index lookups', async () => {
     const executor = createNeo4jCodeGraphExecutor(REPO_ID);
 
     await executor(RESOLVE_BY_NAME_QUERY, { name: 'handler' });
     let [cypher, params] = lastCall();
-    expect(cypher).toContain('(n {repoId: $repoId})');
-    expect(cypher).toContain(
-      "any(l IN labels(n) WHERE l IN ['Function', 'Method', 'CodeElement'])",
-    );
-    expect(cypher).not.toContain('labels(n) IN');
+    expect(cypher).toContain('(n:Function {repoId: $repoId})');
+    expect(cypher).toContain('(n:Method {repoId: $repoId})');
+    expect(cypher).toContain('(n:CodeElement {repoId: $repoId})');
+    expect(cypher).not.toContain('(n {repoId: $repoId})');
+    expect(cypher).not.toContain('any(l IN labels(n)');
+    expect(countRepoScopes(cypher)).toBe(3);
+    expect(cypher).toContain('\nUNION\n');
+    expect(cypher).not.toContain('UNION ALL');
+    expect(cypher.match(/LIMIT 2/g)).toHaveLength(3);
     expect(cypher).toContain("n.name = $name AND n.filePath <> ''");
-    expect(cypher).toContain('LIMIT 2');
     expect(params).toEqual({ name: 'handler', repoId: REPO_ID });
 
     await executor(RESOLVE_IN_MODULE_QUERY, { name: 'handler', fileDot: 'src/h.', fileSlash: 'src/h/' });
@@ -153,7 +156,8 @@ describe('createNeo4jCodeGraphExecutor', () => {
     expect(cypher).toContain(
       'n.name = $name AND (n.filePath STARTS WITH $fileDot OR n.filePath STARTS WITH $fileSlash)',
     );
-    expect(cypher).toContain("any(l IN labels(n) WHERE l IN ['Function', 'Method', 'CodeElement'])");
+    expect(countRepoScopes(cypher)).toBe(3);
+    expect(cypher).toContain('\nUNION\n');
     expect(params).toEqual({
       name: 'handler',
       fileDot: 'src/h.',
@@ -167,6 +171,7 @@ describe('createNeo4jCodeGraphExecutor', () => {
     });
     [cypher, params] = lastCall();
     expect(cypher).toContain('n.filePath IN $filePaths');
+    expect(countRepoScopes(cypher)).toBe(3);
     expect(params).toEqual({
       name: 'handler',
       filePaths: ['src/h.ts', 'src/h/index.ts'],

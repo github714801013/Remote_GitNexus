@@ -23,6 +23,7 @@ export const SYMBOL_NAME_INDEX_LABELS = [
   'Tool',
 ] as const;
 const CODE_NODE_LABEL = 'CodeNode';
+const SYMBOL_FILE_INDEX_LABELS = ['Function', 'Method', 'CodeElement', 'Constructor'] as const;
 
 const constraintForLabel = (label: string): string => {
   return `CREATE CONSTRAINT gitnexus_${label}_repo_id IF NOT EXISTS FOR (n:\`${label}\`) REQUIRE (n.repoId, n.id) IS UNIQUE`;
@@ -30,6 +31,10 @@ const constraintForLabel = (label: string): string => {
 
 const indexForLabelName = (label: string): string => {
   return `CREATE INDEX gitnexus_${label}_repo_name IF NOT EXISTS FOR (n:\`${label}\`) ON (n.repoId, n.name)`;
+};
+
+const indexForLabelFilePath = (label: string): string => {
+  return `CREATE INDEX gitnexus_${label}_repo_filePath IF NOT EXISTS FOR (n:\`${label}\`) ON (n.repoId, n.filePath)`;
 };
 
 const fulltextIndexFor = ({ table, indexName, properties }: FTSIndexDefinition): string => {
@@ -54,6 +59,7 @@ export const getNeo4jSchemaStatements = (
     'CREATE FULLTEXT INDEX cross_repo_http_calls_fts IF NOT EXISTS FOR (n:`CodeNode`) ON EACH [n.crossRepoHttpCallKeys]',
     ...FTS_INDEXES.map(fulltextIndexFor),
     ...SYMBOL_NAME_INDEX_LABELS.map(indexForLabelName),
+    ...SYMBOL_FILE_INDEX_LABELS.map(indexForLabelFilePath),
   ];
   const vectorIndexes = [
     `CREATE VECTOR INDEX code_embedding_idx IF NOT EXISTS FOR (n:\`${EMBEDDING_TABLE_NAME}\`) ON (n.embedding) OPTIONS { indexConfig: { \`vector.dimensions\`: ${embeddingDims}, \`vector.similarity_function\`: 'cosine' } }`,

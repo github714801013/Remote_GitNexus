@@ -58,6 +58,18 @@ describe('Neo4j schema statements', () => {
     );
   });
 
+  it('creates repo-scoped filePath indexes for symbol labels used by route extraction', async () => {
+    const { getNeo4jSchemaStatements } = await import('../../src/core/neo4j/schema.js');
+
+    const statements = getNeo4jSchemaStatements({ embeddingDims: 512 });
+
+    for (const label of ['Function', 'Method', 'CodeElement', 'Constructor']) {
+      expect(statements.indexes).toContain(
+        `CREATE INDEX gitnexus_${label}_repo_filePath IF NOT EXISTS FOR (n:\`${label}\`) ON (n.repoId, n.filePath)`,
+      );
+    }
+  });
+
   it('creates the CodeEmbedding constraint and vector index', async () => {
     const { getNeo4jSchemaStatements } = await import('../../src/core/neo4j/schema.js');
 

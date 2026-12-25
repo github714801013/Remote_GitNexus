@@ -1,8 +1,8 @@
 /**
- * Issue #2325 (http-route extractor half): `RESOLVE_BY_NAME_QUERY` and
- * `RESOLVE_IN_MODULE_QUERY` were converted from the `MATCH (n:A|B)` multi-label
- * disjunction to the `labels(n) IN [...]` allowlist form, for consistency with
- * the manifest custom-branch fix.
+ * Issue #2325 (http-route extractor half): the exported resolve queries use
+ * explicit per-label `MATCH (n:Label)` + `UNION` branches with per-branch
+ * `LIMIT 2` (indexable on Neo4j, and avoids the reserved-keyword disjunction
+ * parser failure from #2325).
  *
  * IMPORTANT nuance (verified against the real parser): the actual #2325 failure
  * was triggered by *reserved-keyword* labels. LadybugDB's parser rejects a
@@ -36,13 +36,17 @@ const SEED = [
   `CREATE (:Function {id:'fn:listUsers:test-decoy', name:'listUsers', filePath:'src/handlers/users.test.ts', startLine:1, endLine:9, content:'', description:''})`,
   `CREATE (:Function {id:'fn:listUsers:admin', name:'listUsers', filePath:'src/admin/users.ts', startLine:1, endLine:9, content:'', description:''})`,
   // IN_MODULE label-allowlist decoy: same name, SAME module prefix, wrong label.
-  // The STARTS-WITH prefix would match it, so only the `labels(n) IN [...]` filter
-  // excludes it — drop the filter and this surfaces, flipping the row count.
+  // The STARTS-WITH prefix would match it, so only the explicit label branches
+  // exclude it — drop the label scoping and this surfaces, flipping the row count.
   `CREATE (:File {id:'file:listUsers:handlers', name:'listUsers', filePath:'src/handlers/users.ts'})`,
   // LIMIT 2 cap: three same-named Functions — the uniqueness count must stay exact.
   `CREATE (:Function {id:'fn:dup:1', name:'dup', filePath:'src/a.ts', startLine:1, endLine:9, content:'', description:''})`,
   `CREATE (:Function {id:'fn:dup:2', name:'dup', filePath:'src/b.ts', startLine:1, endLine:9, content:'', description:''})`,
   `CREATE (:Function {id:'fn:dup:3', name:'dup', filePath:'src/c.ts', startLine:1, endLine:9, content:'', description:''})`,
+  // UNION AMBIGUITY: the same name in two different label branches must still
+  // return two rows (per-branch LIMIT must not hide the duplicate).
+  `CREATE (:Function {id:'fn:mixed', name:'mixed', filePath:'src/mixed.ts', startLine:1, endLine:9, content:'', description:''})`,
+  `CREATE (:Method {id:'method:mixed', name:'mixed', filePath:'src/mixed.ts', startLine:1, endLine:9, content:'', description:''})`,
 ];
 
 withTestLbugDB(
@@ -88,13 +92,20 @@ withTestLbugDB(
       expect(rows).toHaveLength(2);
     });
 
+    it('RESOLVE_BY_NAME_QUERY unions all label branches so cross-label duplicates stay ambiguous', async () => {
+      await initLbug(handle.repoId, handle.dbPath);
+      const rows = await executeParameterized(handle.repoId, RESOLVE_BY_NAME_QUERY, {
+        name: 'mixed',
+      });
+      expect(rows).toHaveLength(2);
+    });
+
     it('LadybugDB rejects a disjunction naming a reserved-keyword label (the real #2325 trigger)', async () => {
       await initLbug(handle.repoId, handle.dbPath);
       // The genuine #2325 failure: a `MATCH (n:A|B)` disjunction whose label set
       // includes a reserved keyword (`Macro`/`Union`) is a parser error the
       // resolver's try/catch silently swallowed. The exported queries avoid this
-      // by using the `labels(n) IN [...]` allowlist form. (The http-route
-      // `Function|Method|CodeElement` form parses — this guards the real cause.)
+      // by branching on explicit labels via `UNION` instead of a disjunction.
       await expect(
         executeParameterized(
           handle.repoId,
