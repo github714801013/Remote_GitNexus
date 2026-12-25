@@ -12,6 +12,10 @@ import { isNeo4jBackendEnabled } from '../../src/core/neo4j/config.js';
 import { applyNeo4jSchema } from '../../src/core/neo4j/graph-loader.js';
 import { listRegisteredRepos } from '../../src/storage/repo-manager.js';
 import { runCrossRepoAssociation } from '../../src/core/neo4j/cross-repo-association.js';
+import {
+  runCrossRepoAssociationInWorker,
+  stopAssociationWorker,
+} from '../../src/core/neo4j/association-worker-client.js';
 
 vi.mock('../../src/core/neo4j/config.js', () => ({
   isNeo4jBackendEnabled: vi.fn(() => true),
@@ -28,6 +32,17 @@ vi.mock('../../src/core/neo4j/cross-repo-association.js', () => ({
     candidates: 0,
     updatedAt: '2026-12-24T00:00:00.000Z',
   })),
+}));
+vi.mock('../../src/core/neo4j/association-worker-client.js', () => ({
+  runCrossRepoAssociationInWorker: vi.fn(async (input: { repoId: string }) => ({
+    repoId: input.repoId,
+    providerRoutes: 1,
+    callers: 1,
+    edges: 1,
+    candidates: 0,
+    updatedAt: '2026-12-24T00:00:00.000Z',
+  })),
+  stopAssociationWorker: vi.fn(async () => {}),
 }));
 vi.mock('../../src/storage/repo-manager.js', () => ({
   listRegisteredRepos: vi.fn(async () => []),
@@ -47,7 +62,7 @@ describe('cross-repo association coordinator', () => {
     vi.clearAllMocks();
     vi.mocked(isNeo4jBackendEnabled).mockReturnValue(true);
     vi.mocked(applyNeo4jSchema).mockResolvedValue(undefined);
-    vi.mocked(runCrossRepoAssociation).mockImplementation(async (input) => ({
+    vi.mocked(runCrossRepoAssociationInWorker).mockImplementation(async (input) => ({
       repoId: input.repoId,
       providerRoutes: 1,
       callers: 1,
@@ -55,6 +70,7 @@ describe('cross-repo association coordinator', () => {
       candidates: 0,
       updatedAt: '2026-12-24T00:00:00.000Z',
     }));
+    vi.mocked(stopAssociationWorker).mockResolvedValue(undefined);
     vi.mocked(listRegisteredRepos).mockResolvedValue([]);
   });
 
@@ -70,6 +86,7 @@ describe('cross-repo association coordinator', () => {
     startCrossRepoAssociationBackfill();
     await flush();
     expect(runCrossRepoAssociation).not.toHaveBeenCalled();
+    expect(runCrossRepoAssociationInWorker).not.toHaveBeenCalled();
     expect(listRegisteredRepos).not.toHaveBeenCalled();
     expect(await runCrossRepoAssociationNow({ repoId: 'dev-a', repoPath: '/repos/a' })).toBeNull();
   });
@@ -80,7 +97,7 @@ describe('cross-repo association coordinator', () => {
       releaseFirst = resolve;
     });
     const order: string[] = [];
-    vi.mocked(runCrossRepoAssociation).mockImplementation(async (input) => {
+    vi.mocked(runCrossRepoAssociationInWorker).mockImplementation(async (input) => {
       order.push(input.repoId);
       if (input.repoId === 'dev-a') await firstGate;
       return {
@@ -105,6 +122,7 @@ describe('cross-repo association coordinator', () => {
     releaseFirst();
     await flush();
     expect(order).toEqual(['dev-a', 'dev-b']);
+    expect(runCrossRepoAssociation).not.toHaveBeenCalled();
     expect(getCrossRepoAssociationStatus('dev-a')).toMatchObject({
       state: 'ready',
       attempts: 1,
@@ -117,7 +135,7 @@ describe('cross-repo association coordinator', () => {
 
   it('retries failed syncs with exponential backoff until success', async () => {
     let attempts = 0;
-    vi.mocked(runCrossRepoAssociation).mockImplementation(async (input) => {
+    vi.mocked(runCrossRepoAssociationInWorker).mockImplementation(async (input) => {
       attempts += 1;
       if (attempts < 3) throw new Error(`boom-${attempts}`);
       return {
@@ -154,7 +172,7 @@ describe('cross-repo association coordinator', () => {
   });
 
   it('stops retrying after three failed retries and reports failed', async () => {
-    vi.mocked(runCrossRepoAssociation).mockRejectedValue(new Error('offline'));
+    vi.mocked(runCrossRepoAssociationInWorker).mockRejectedValue(new Error('offline'));
     scheduleCrossRepoAssociation({ repoId: 'dev-a', repoPath: '/repos/a' });
     await flush();
     await vi.advanceTimersByTimeAsync(1000);
@@ -163,7 +181,7 @@ describe('cross-repo association coordinator', () => {
     await flush();
     await vi.advanceTimersByTimeAsync(4000);
     await flush();
-    expect(runCrossRepoAssociation).toHaveBeenCalledTimes(4);
+    expect(runCrossRepoAssociationInWorker).toHaveBeenCalledTimes(4);
     expect(getCrossRepoAssociationStatus('dev-a')).toMatchObject({
       state: 'failed',
       attempts: 4,
@@ -171,7 +189,7 @@ describe('cross-repo association coordinator', () => {
     });
     expect(getCrossRepoAssociationSummary()).toMatchObject({ state: 'failed', failed: 1 });
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(runCrossRepoAssociation).toHaveBeenCalledTimes(4);
+    expect(runCrossRepoAssociationInWorker).toHaveBeenCalledTimes(4);
   });
 
   it('retries runCrossRepoAssociationNow before surfacing failure', async () => {
@@ -195,17 +213,43 @@ describe('cross-repo association coordinator', () => {
     startCrossRepoAssociationBackfill();
     startCrossRepoAssociationBackfill();
     await flush();
-    expect(runCrossRepoAssociation).toHaveBeenCalledTimes(2);
+    expect(runCrossRepoAssociationInWorker).toHaveBeenCalledTimes(2);
     expect(listRegisteredRepos).toHaveBeenCalledTimes(1);
   });
 
   it('stop clears pending retry timers', async () => {
-    vi.mocked(runCrossRepoAssociation).mockRejectedValue(new Error('offline'));
+    vi.mocked(runCrossRepoAssociationInWorker).mockRejectedValue(new Error('offline'));
     scheduleCrossRepoAssociation({ repoId: 'dev-a', repoPath: '/repos/a' });
     await flush();
-    expect(runCrossRepoAssociation).toHaveBeenCalledTimes(1);
+    expect(runCrossRepoAssociationInWorker).toHaveBeenCalledTimes(1);
     await stopCrossRepoAssociation();
+    expect(stopAssociationWorker).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(runCrossRepoAssociation).toHaveBeenCalledTimes(1);
+    expect(runCrossRepoAssociationInWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('stop aborts the active worker job instead of waiting forever', async () => {
+    let rejectActive!: (error: Error) => void;
+    vi.mocked(runCrossRepoAssociationInWorker).mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          rejectActive = reject;
+        }),
+    );
+    vi.mocked(stopAssociationWorker).mockImplementation(async () => {
+      rejectActive(new Error('worker stopped'));
+    });
+    scheduleCrossRepoAssociation({ repoId: 'dev-a', repoPath: '/repos/a' });
+    await flush();
+    expect(getCrossRepoAssociationStatus('dev-a').state).toBe('updating');
+
+    await stopCrossRepoAssociation();
+    expect(stopAssociationWorker).toHaveBeenCalledTimes(1);
+    expect(getCrossRepoAssociationStatus('dev-a')).toMatchObject({
+      state: 'failed',
+      lastError: 'worker stopped',
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(runCrossRepoAssociationInWorker).toHaveBeenCalledTimes(1);
   });
 });

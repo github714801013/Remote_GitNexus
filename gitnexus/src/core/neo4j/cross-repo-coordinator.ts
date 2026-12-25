@@ -7,6 +7,10 @@ import {
   type CrossRepoAssociationInput,
   type CrossRepoAssociationSummary,
 } from './cross-repo-association.js';
+import {
+  runCrossRepoAssociationInWorker,
+  stopAssociationWorker,
+} from './association-worker-client.js';
 
 export type CrossRepoAssociationState = 'idle' | 'queued' | 'updating' | 'ready' | 'failed';
 
@@ -86,7 +90,7 @@ async function processItem(item: QueueItem): Promise<void> {
   record.attempts += 1;
   try {
     await ensureSchemaReady();
-    const summary = await runCrossRepoAssociation({
+    const summary = await runCrossRepoAssociationInWorker({
       repoId: item.repoId,
       repoPath: item.repoPath,
     });
@@ -198,6 +202,7 @@ export async function stopCrossRepoAssociation(): Promise<void> {
   queue.length = 0;
   for (const timer of retryTimers.values()) clearTimeout(timer);
   retryTimers.clear();
+  await stopAssociationWorker();
   const pending = activeDrain;
   if (pending) {
     try {
